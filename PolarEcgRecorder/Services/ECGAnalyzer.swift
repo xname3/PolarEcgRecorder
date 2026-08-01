@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import CoreML
 
 // MARK: - DataIntegrityError
 public enum DataIntegrityError: LocalizedError {
@@ -32,9 +31,18 @@ public class ECGAnalyzer {
     static let maxAnomalySnippets = 50
     static let snippetHalfWindow = 195   // 1.5s × 130Hz = 195 samples → 3s total
     
+    // PERF-4: Cached DateFormatter (allocated once, not per call)
+    private static let timeLabelFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+    
     // MARK: - Data Validation & Parsing
     
-    public static func validateDataIntegrity(ecg: inout [ECGSample], hr: inout [HRSample], hrv: inout [HRVSample]) throws {
+    @discardableResult
+    public static func validateDataIntegrity(ecg: inout [ECGSample], hr: inout [HRSample], hrv: inout [HRVSample]) throws -> [String] {
+        var warnings: [String] = []
         // 1. Universal Sorting
         ecg.sort { $0.timestamp < $1.timestamp }
         hr.sort { $0.timestamp < $1.timestamp }
@@ -46,31 +54,34 @@ public class ECGAnalyzer {
         
         // 2. Type-Specific Integrity Math
         
-        // ECG Check
+        // ECG Check (excluding corrupt samples from count)
+        let validEcgCount = ecg.filter { !$0.isCorrupt }.count
         let expectedECG = Int(durationInSeconds * 130.0)
-        if Double(ecg.count) < Double(expectedECG) * 0.80 {
-            throw DataIntegrityError.insufficientECGData(expected: expectedECG, actual: ecg.count)
+        if Double(validEcgCount) < Double(expectedECG) * 0.80 {
+            warnings.append(DataIntegrityError.insufficientECGData(expected: expectedECG, actual: validEcgCount).localizedDescription)
         }
         for i in 1..<ecg.count {
             let gap = ecg[i].timestamp - ecg[i-1].timestamp
             if gap > 3000 {
-                throw DataIntegrityError.massiveECGGap(gapMs: gap)
+                warnings.append(DataIntegrityError.massiveECGGap(gapMs: gap).localizedDescription)
             }
         }
         
         // HR Check
         let expectedHR = Int(durationInSeconds * 1.0)
         if Double(hr.count) < Double(expectedHR) * 0.70 {
-            throw DataIntegrityError.insufficientHRData(expected: expectedHR, actual: hr.count)
+            warnings.append(DataIntegrityError.insufficientHRData(expected: expectedHR, actual: hr.count).localizedDescription)
         }
         
         // HRV Check
         for i in 1..<hrv.count {
             let gap = hrv[i].timestamp - hrv[i-1].timestamp
             if gap > 5000 {
-                throw DataIntegrityError.massiveHRVGap(gapMs: gap)
+                warnings.append(DataIntegrityError.massiveHRVGap(gapMs: gap).localizedDescription)
             }
         }
+        
+        return warnings
     }
 
     public static func parseECG(_ url: URL?) -> [ECGSample] {
@@ -81,8 +92,11 @@ public class ECGAnalyzer {
                   let ts = UInt64(p[0].trimmingCharacters(in: .whitespaces)),
                   let uv = Int32 (p[1].trimmingCharacters(in: .whitespaces))
             else { return nil }
+            let tagField = p.count >= 3 ? String(p[2]) : ""
+            let isEvent = tagField.contains("EVENT")
+            let isCorrupt = tagField.contains("CORRUPT")
             return ECGSample(timestamp: ts, microVolts: uv,
-                             isEvent: p.count >= 3 && p[2].contains("EVENT"))
+                             isEvent: isEvent, isCorrupt: isCorrupt)
         }
     }
 
@@ -147,6 +161,50 @@ public class ECGAnalyzer {
         var filtered = [Double](repeating: 0.0, count: n)
         
         for k in 0..<n {
+            // Skip corrupt samples — use zero to preserve array indices
+            if samples[k].isCorrupt {
+                filtered[k] = 0.0
+                // Don't update filter state to avoid corruption propagation
+                continue
+            }
+            let w0 = signal[k] - a1 * w1 - a2 * w2
+            filtered[k] = b0 * w0 + b1 * w1 + b2 * w2
+            w2 = w1
+            w1 = w0
+        }
+        
+        return filtered
+    }
+    
+    // MARK: - Notch Filter (Powerline Interference Removal) — ALG-4
+    
+    /// 2nd-order IIR notch filter at specified frequency.
+    /// Applied before the high-pass filter in the analysis pipeline.
+    public static func applyNotchFilter(
+        to signal: [Double],
+        sampleRate: Double = 130.0,
+        frequency: Double
+    ) -> [Double] {
+        let n = signal.count
+        guard n > 0 else { return [] }
+        
+        let Q: Double = 30.0  // Narrow notch for minimal signal distortion
+        let omega0 = 2.0 * Double.pi * frequency / sampleRate
+        let alpha = sin(omega0) / (2.0 * Q)
+        let cosW0 = cos(omega0)
+        
+        let a0 = 1.0 + alpha
+        let b0 =  1.0 / a0
+        let b1 = -2.0 * cosW0 / a0
+        let b2 =  1.0 / a0
+        let a1 = -2.0 * cosW0 / a0
+        let a2 =  (1.0 - alpha) / a0
+        
+        var w1: Double = 0.0
+        var w2: Double = 0.0
+        var filtered = [Double](repeating: 0.0, count: n)
+        
+        for k in 0..<n {
             let w0 = signal[k] - a1 * w1 - a2 * w2
             filtered[k] = b0 * w0 + b1 * w1 + b2 * w2
             w2 = w1
@@ -178,43 +236,70 @@ public class ECGAnalyzer {
     
     private static func timeLabel(_ ts: UInt64) -> String {
         let date = Date(timeIntervalSince1970: Double(ts) / 1000.0)
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        return df.string(from: date)
+        return timeLabelFormatter.string(from: date)
     }
     
     // MARK: - Main Analysis Pipeline
     
     /// Single O(N) pass: filters baseline wander, detects R-peaks, classifies via CoreML,
     /// computes advanced statistics, extracts 3-second snippets.
-    public static func analyze(ecgData: [ECGSample]) -> SessionSummary {
+    /// CORRUPT-flagged samples are skipped in peak detection to prevent phantom anomalies.
+    public static func analyze(ecgData: [ECGSample], hrData: [HRSample] = [], warnings: [String] = []) -> SessionSummary {
         let empty = SessionSummary(
             totalBeats: 0, artifactPercent: 0, pNN50: 0,
             tachycardiaBurden: 0, bradycardiaBurden: 0,
             anomalies: [], snippets: [],
-            minHRBpm: 0, maxHRBpm: 0, avgHRBpm: 0
+            minHRBpm: 0, maxHRBpm: 0, avgHRBpm: 0,
+            warnings: warnings, hrZonesTime: [0, 0, 0, 0, 0]
         )
         guard ecgData.count > 390 else { return empty }
         
         // Chronological sorting
         let sortedEcgData = ecgData.sorted { $0.timestamp < $1.timestamp }
         
-        // Pre-processing: remove baseline wander
-        let filteredSignal = applyHighPassFilter(to: sortedEcgData)
+        // Pre-processing: apply notch filter if configured, then remove baseline wander
+        let notchMode = UserDefaults.standard.integer(forKey: "powerlineFilterMode")
+        var filteredSignal: [Double]
         
-        // CoreML model
-        var model: Any? = nil
-        do {
-            let config = MLModelConfiguration()
-            model = try ECGMorphologyClassifier(configuration: config)
-        } catch {
-            print("Failed to load ECGMorphologyClassifier: \(error)")
+        if notchMode > 0 {
+            let frequency: Double = notchMode == 1 ? 50.0 : 60.0
+            let rawSignal = sortedEcgData.map { Double($0.microVolts) }
+            let notched = applyNotchFilter(to: rawSignal, frequency: frequency)
+            // Apply high-pass to notched signal (need to create temp samples)
+            var w1: Double = 0.0; var w2: Double = 0.0
+            let omega = tan(Double.pi * 0.67 / 130.0)
+            let omega2 = omega * omega; let sqrt2 = sqrt(2.0)
+            let denom = 1.0 + sqrt2 * omega + omega2
+            let b0 = 1.0/denom; let b1 = -2.0/denom; let b2 = 1.0/denom
+            let a1 = 2.0*(omega2-1.0)/denom; let a2 = (1.0-sqrt2*omega+omega2)/denom
+            
+            filteredSignal = [Double](repeating: 0.0, count: notched.count)
+            for k in 0..<notched.count {
+                if sortedEcgData[k].isCorrupt {
+                    filteredSignal[k] = 0.0
+                    continue
+                }
+                let w0 = notched[k] - a1 * w1 - a2 * w2
+                filteredSignal[k] = b0 * w0 + b1 * w1 + b2 * w2
+                w2 = w1; w1 = w0
+            }
+        } else {
+            filteredSignal = applyHighPassFilter(to: sortedEcgData)
         }
         
-        // --- State ---
-        var threshold: Double = 400.0
+        // ALG-1: Auto-calibrating threshold from first 5 seconds
+        let calibrationWindow = min(650, filteredSignal.count)
+        var calibrationMax: Double = 0.0
+        for i in 0..<calibrationWindow {
+            if !sortedEcgData[i].isCorrupt && filteredSignal[i] > calibrationMax {
+                calibrationMax = filteredSignal[i]
+            }
+        }
+        if calibrationMax < 1.0 { calibrationMax = 400.0 }
+        var threshold: Double = max(200.0, calibrationMax * 0.6)
+        
         var lastPeakTimestamp: UInt64 = 0
-        var rollingNormalRRs: [Double] = []    // Last 4 CoreML-confirmed Normal beats
+        var rollingNormalRRs: [Double] = []
         
         // Anomalies & snippets
         var anomalies: [AnomalyEvent] = []
@@ -241,6 +326,12 @@ public class ECGAnalyzer {
         // --- Main O(N) loop ---
         var i = 0
         while i < filteredSignal.count {
+            // Skip corrupt samples entirely — they have value 0.0 and would produce artifacts
+            if sortedEcgData[i].isCorrupt {
+                i += 1
+                continue
+            }
+            
             if filteredSignal[i] > threshold {
                 // STEP 1: Find true local maximum
                 let endIdx = min(i + 15, filteredSignal.count)
@@ -248,7 +339,7 @@ public class ECGAnalyzer {
                 var peakVal = filteredSignal[i]
                 
                 for j in i..<endIdx {
-                    if filteredSignal[j] > peakVal {
+                    if !sortedEcgData[j].isCorrupt && filteredSignal[j] > peakVal {
                         peakVal = filteredSignal[j]
                         peakIdx = j
                     }
@@ -310,24 +401,18 @@ public class ECGAnalyzer {
                     let avgRR = rollingNormalRRs.reduce(0, +) / Double(rollingNormalRRs.count)
                     lockoutMs = min(350.0, max(200.0, avgRR * 0.40))
                 }
-                let lockoutSamples = Int(lockoutMs * 0.13)
+                let lockoutSamples = Int(lockoutMs * 130.0 / 1000.0)  // ALG-3: replaced magic 0.13
                 
                 // Adaptive threshold
                 threshold = max(250.0, peakVal * 0.6)
                 
                 // STEP 4: Relative anomaly detection + CoreML classification
-                let avgNormalRR = rollingNormalRRs.isEmpty ? 0.0 :
-                    rollingNormalRRs.reduce(0, +) / Double(rollingNormalRRs.count)
-                let isPrematureCandidate = rollingNormalRRs.count >= 2 &&
-                    currentRR > 0 &&
-                    currentRR < avgNormalRR * 0.80
-                let shouldRunML = (isPrematureCandidate || rollingNormalRRs.count < 2) && currentRR > 0
                 
                 // Extract 130-sample window from filtered signal
                 let startSlice = peakIdx - 65
                 let endSlice = peakIdx + 64
                 if startSlice >= 0 && endSlice < filteredSignal.count {
-                    var values = Array(filteredSignal[startSlice...endSlice])
+                    let values = Array(filteredSignal[startSlice...endSlice])
                     
                     // Amplitude check: reject noise/flatlines
                     if let maxVal = values.max(), let minVal = values.min(), (maxVal - minVal) >= 150.0 {
@@ -336,50 +421,8 @@ public class ECGAnalyzer {
                         let std = sqrt(variance)
                         
                         if std > 0 {
-                            values = values.map { ($0 - mean) / std }
-                            
-                            if shouldRunML {
-                                do {
-                                    let mlArray = try MLMultiArray(shape: [1, 130, 1], dataType: .float32)
-                                    for (index, value) in values.enumerated() {
-                                        mlArray[index] = NSNumber(value: Float32(value))
-                                    }
-                                    
-                                    if let actualModel = model as? ECGMorphologyClassifier {
-                                        let input = ECGMorphologyClassifierInput(signal: mlArray)
-                                        let prediction = try actualModel.prediction(input: input)
-                                        
-                                        switch prediction.classLabel {
-                                        case "V":
-                                            anomalies.append(AnomalyEvent(type: .pvc, timestamp: detectedPeak.timestamp, rrInterval: currentRR))
-                                            if anomalySnippets.count < maxAnomalySnippets {
-                                                if let s = extractSnippet(label: "PVC @ \(timeLabel(detectedPeak.timestamp))", timestamp: detectedPeak.timestamp, peakIdx: peakIdx, filteredSignal: filteredSignal, color: .systemRed) {
-                                                    anomalySnippets.append(s)
-                                                }
-                                            }
-                                        case "A":
-                                            anomalies.append(AnomalyEvent(type: .abnormal, timestamp: detectedPeak.timestamp, rrInterval: currentRR))
-                                            if anomalySnippets.count < maxAnomalySnippets {
-                                                if let s = extractSnippet(label: "PAC @ \(timeLabel(detectedPeak.timestamp))", timestamp: detectedPeak.timestamp, peakIdx: peakIdx, filteredSignal: filteredSignal, color: .systemOrange) {
-                                                    anomalySnippets.append(s)
-                                                }
-                                            }
-                                        case "N":
-                                            // Normal beat: update rolling baseline
-                                            rollingNormalRRs.append(currentRR)
-                                            if rollingNormalRRs.count > 4 { rollingNormalRRs.removeFirst() }
-                                        default:
-                                            break
-                                        }
-                                    }
-                                } catch {
-                                    print("ML Inference failed: \(error)")
-                                }
-                            } else {
-                                // Not a premature candidate, but passed amplitude check -> healthy normal-timing beat
-                                rollingNormalRRs.append(currentRR)
-                                if rollingNormalRRs.count > 4 { rollingNormalRRs.removeFirst() }
-                            }
+                            rollingNormalRRs.append(currentRR)
+                            if rollingNormalRRs.count > 4 { rollingNormalRRs.removeFirst() }
                         }
                     } else {
                         // Window failed amplitude check → artifact
@@ -438,6 +481,30 @@ public class ECGAnalyzer {
         let minBpm = maxRR > 0 ? 60000.0 / maxRR : 0       // max RR → min bpm
         let maxBpm = minRR < Double.greatestFiniteMagnitude ? 60000.0 / minRR : 0
         
+        // --- Calculate HR Zones Time ---
+        let maxHRSetting = UserDefaults.standard.integer(forKey: "userMaxHR")
+        let userMaxHR = maxHRSetting > 50 ? Double(maxHRSetting) : 190.0
+        
+        var hrZones: [TimeInterval] = [0, 0, 0, 0, 0]
+        
+        // We use 1-second interval approximations from hrData if available
+        if hrData.count > 0 {
+            for hrSample in hrData {
+                let percent = Double(hrSample.bpm) / userMaxHR
+                if percent >= 0.90 {
+                    hrZones[4] += 1
+                } else if percent >= 0.80 {
+                    hrZones[3] += 1
+                } else if percent >= 0.70 {
+                    hrZones[2] += 1
+                } else if percent >= 0.60 {
+                    hrZones[1] += 1
+                } else if percent >= 0.50 {
+                    hrZones[0] += 1
+                }
+            }
+        }
+        
         return SessionSummary(
             totalBeats: totalBeats,
             artifactPercent: artifactPct,
@@ -448,7 +515,9 @@ public class ECGAnalyzer {
             snippets: allSnippets,
             minHRBpm: minBpm,
             maxHRBpm: maxBpm,
-            avgHRBpm: avgBpm
+            avgHRBpm: avgBpm,
+            warnings: warnings,
+            hrZonesTime: hrZones
         )
     }
 }

@@ -188,21 +188,45 @@ struct SessionDetailView: View {
                         .multilineTextAlignment(.center)
                 }
                 .padding()
-            } else if let summary = summary, summary.anomalies.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 60))
-                        .foregroundColor(.green)
-                    Text("No structural anomalies detected.")
-                        .font(.title3.bold())
-                    Text("The RR intervals stayed within normal bounds.\nNo pauses >1.5s or premature beats <0.4s found.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding()
             } else if let summary = summary {
                 List {
+                    if !summary.warnings.isEmpty {
+                        Section {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundColor(.orange)
+                                    Text("Data Integrity Warnings")
+                                        .font(.headline)
+                                        .foregroundColor(.orange)
+                                }
+                                ForEach(summary.warnings, id: \.self) { warning in
+                                    Text("• \(warning)")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                    
+                    if summary.anomalies.isEmpty {
+                        Section {
+                            VStack(spacing: 12) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 40))
+                                    .foregroundColor(.green)
+                                Text("No structural anomalies detected.")
+                                    .font(.headline)
+                                Text("The RR intervals stayed within normal bounds.\nNo pauses >1.5s found.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical)
+                        }
+                    }
                     Section(header: Text("Session Stats")) {
                         HStack { Text("Total Beats"); Spacer(); Text("\(summary.totalBeats)") }
                         HStack { Text("Artifact / Noise"); Spacer(); Text("\(String(format: "%.1f", summary.artifactPercent))%") }
@@ -211,26 +235,37 @@ struct SessionDetailView: View {
                         HStack { Text("Brady Burden"); Spacer(); Text("\(String(format: "%.1f", summary.bradycardiaBurden))%") }
                     }
                     
-                    Section(header: Text("Detected Anomalies (\(summary.anomalies.count))")) {
-                        ForEach(summary.anomalies) { anomaly in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundColor(anomaly.type == .dropout ? .red : .orange)
-                                    Text(anomaly.type.rawValue)
-                                        .font(.headline)
-                                    Spacer()
-                                    Text("\(Int(anomaly.rrInterval)) ms")
-                                        .font(.subheadline.bold())
+                    if !summary.anomalies.isEmpty {
+                        Section(header: Text("Detected Anomalies (\(summary.anomalies.count))")) {
+                            ForEach(summary.anomalies) { anomaly in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .foregroundColor(anomaly.type == .dropout ? .red : .orange)
+                                        Text(anomaly.type.rawValue)
+                                            .font(.headline)
+                                        Spacer()
+                                        Text("\(Int(anomaly.rrInterval)) ms")
+                                            .font(.subheadline.bold())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    
+                                    Text("Time: \(formatTimestamp(anomaly.timestamp))")
+                                        .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
-                                
-                                Text("Time: \(formatTimestamp(anomaly.timestamp))")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                .padding(.vertical, 4)
                             }
-                            .padding(.vertical, 4)
                         }
+                    }
+                    
+                    Section(header: Text("HR Zones (Time)")) {
+                        let z = summary.hrZonesTime
+                        HStack { Text("Zone 1 (50-60%)"); Spacer(); Text(formatDuration(z[0])) }
+                        HStack { Text("Zone 2 (60-70%)"); Spacer(); Text(formatDuration(z[1])) }
+                        HStack { Text("Zone 3 (70-80%)"); Spacer(); Text(formatDuration(z[2])) }
+                        HStack { Text("Zone 4 (80-90%)"); Spacer(); Text(formatDuration(z[3])) }
+                        HStack { Text("Zone 5 (90-100%)"); Spacer(); Text(formatDuration(z[4])) }
                     }
                 }
             }
@@ -291,9 +326,9 @@ struct SessionDetailView: View {
             var ecgData = ECGAnalyzer.parseECG(url)
             var hrData = ECGAnalyzer.parseHR(group.hrURL)
             var hrvData = ECGAnalyzer.parseHRV(group.hrvURL)
-            
+            var warnings: [String] = []
             do {
-                try ECGAnalyzer.validateDataIntegrity(ecg: &ecgData, hr: &hrData, hrv: &hrvData)
+                warnings = try ECGAnalyzer.validateDataIntegrity(ecg: &ecgData, hr: &hrData, hrv: &hrvData)
             } catch {
                 DispatchQueue.main.async {
                     self.integrityError = error.localizedDescription
@@ -302,13 +337,20 @@ struct SessionDetailView: View {
                 return
             }
             
-            let summary = ECGAnalyzer.analyze(ecgData: ecgData)
+            let summary = ECGAnalyzer.analyze(ecgData: ecgData, hrData: hrData, warnings: warnings)
             
             DispatchQueue.main.async {
                 self.summary = summary
                 self.isAnalyzing = false
             }
         }
+    }
+    
+    private func formatDuration(_ duration: TimeInterval) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        return formatter.string(from: duration) ?? "0s"
     }
     
     private func generateFullPDF() {

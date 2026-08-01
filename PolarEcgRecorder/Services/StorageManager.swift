@@ -14,6 +14,13 @@ public class StorageManager {
     private var sessionStart: Date?
     private let splitInterval: TimeInterval = 3600
     private let ioQ = DispatchQueue(label: "com.ecgpolar.io", qos: .background)
+    
+    // CRIT-5: Periodic fsync counter
+    private var writesSinceSync = 0
+    private let syncThreshold = 260  // ~2 seconds of ECG data at 130 Hz
+    
+    // CRIT-6: Guard against double session start
+    private var isSessionActive = false
 
     private init() {}
 
@@ -22,9 +29,16 @@ public class StorageManager {
     public func stopSession()      { ioQ.async { self.internalStop()  } }
 
     private func internalStart() {
+        // CRIT-6: Guard against double start
+        if isSessionActive {
+            print("⚠️ StorageManager: startNewSession called while session already active — ignoring")
+            return
+        }
         internalStop()
         let now = Date()
         sessionStart = now
+        isSessionActive = true
+        writesSinceSync = 0
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let ts = f.string(from: now)
 
@@ -35,12 +49,19 @@ public class StorageManager {
     }
 
     private func internalStop() {
+        // CRIT-5: Final sync before closing
+        ecgHandle?.synchronizeFile()
+        hrHandle?.synchronizeFile()
+        rrHandle?.synchronizeFile()
         [ecgHandle, hrHandle, rrHandle].forEach { $0?.closeFile() }
         ecgHandle = nil; hrHandle = nil; rrHandle = nil; sessionStart = nil
+        isSessionActive = false
+        writesSinceSync = 0
     }
 
     private func rotateIfNeeded() {
         guard let s = sessionStart, Date().timeIntervalSince(s) >= splitInterval else { return }
+        isSessionActive = false  // Allow internalStart to proceed
         internalStart()
     }
 
@@ -53,6 +74,17 @@ public class StorageManager {
         let h = try? FileHandle(forWritingTo: url)
         h?.seekToEndOfFile()
         return h
+    }
+    
+    // MARK: - Periodic fsync (CRIT-5)
+    private func syncIfNeeded() {
+        writesSinceSync += 1
+        if writesSinceSync >= syncThreshold {
+            ecgHandle?.synchronizeFile()
+            hrHandle?.synchronizeFile()
+            rrHandle?.synchronizeFile()
+            writesSinceSync = 0
+        }
     }
 
     // MARK: - Event tag
@@ -85,33 +117,50 @@ public class StorageManager {
             self.rotateIfNeeded()
             let tag = self.consumeEcgEventTag(for: timestamp)
             self.write("\(timestamp),\(microVolts),\(tag)\n", to: self.ecgHandle)
+            self.syncIfNeeded()
         }
     }
 
-    public func appendECGBatch(_ batch: [(UInt64, Int32)]) {
+    /// Batch append with optional CORRUPT flag per sample.
+    /// Tuple: (timestamp_ms, raw_voltage, isCorrupt)
+    public func appendECGBatch(_ batch: [(UInt64, Int32, Bool)]) {
         ioQ.async {
             self.rotateIfNeeded()
             var chunk = ""
-            for (ts, v) in batch {
-                let tag = self.consumeEcgEventTag(for: ts)
-                chunk.append("\(ts),\(v),\(tag)\n")
+            for (ts, v, isCorrupt) in batch {
+                let eventTag = self.consumeEcgEventTag(for: ts)
+                // Combine tags: EVENT and/or CORRUPT
+                var tags: [String] = []
+                if !eventTag.isEmpty { tags.append(eventTag) }
+                if isCorrupt { tags.append("CORRUPT") }
+                chunk.append("\(ts),\(v),\(tags.joined(separator: "|"))\n")
             }
             self.write(chunk, to: self.ecgHandle)
+            self.syncIfNeeded()
         }
+    }
+    
+    /// Legacy batch append without corrupt flag (backward compatible)
+    public func appendECGBatch(_ batch: [(UInt64, Int32)]) {
+        appendECGBatch(batch.map { ($0.0, $0.1, false) })
     }
 
     public func appendHR(timestamp: UInt64, bpm: UInt8) {
         ioQ.async {
+            self.rotateIfNeeded()  // EDGE-3: rotation now in all append methods
             let tag = self.consumeHrEventTag(for: timestamp)
             self.write("\(timestamp),\(bpm),\(tag)\n", to: self.hrHandle)
+            self.syncIfNeeded()
         }
     }
 
     /// Writes RMSSD and raw RR intervals (ms) to a dedicated HRV file.
     public func appendRR(timestamp: UInt64, rrIntervals: [Int], rmssd: Double) {
         ioQ.async {
+            self.rotateIfNeeded()  // EDGE-3: rotation now in all append methods
             let rrs = rrIntervals.map(String.init).joined(separator: ";")
             self.write("\(timestamp),\(String(format: "%.2f", rmssd)),\(rrs)\n", to: self.rrHandle)
+            self.syncIfNeeded()
         }
     }
 

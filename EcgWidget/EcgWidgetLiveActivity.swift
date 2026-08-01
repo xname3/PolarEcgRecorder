@@ -20,9 +20,18 @@ struct EcgWidgetLiveActivity: Widget {
                     }
                     Spacer()
                     if context.state.currentHR > 0 {
-                        Text("\(context.state.currentHR) BPM")
-                            .font(.title.bold())
-                            .foregroundColor(.red)
+                        VStack(alignment: .trailing) {
+                            Text("\(context.state.currentHR) BPM")
+                                .font(.title.bold())
+                                .foregroundColor(hrZoneColor(context.state.currentHRZone))
+                            Text("Zone: \(hrZoneLabel(context.state.currentHRZone))")
+                                .font(.caption.bold())
+                                .foregroundColor(hrZoneColor(context.state.currentHRZone))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(hrZoneColor(context.state.currentHRZone).opacity(0.2))
+                                .cornerRadius(4)
+                        }
                     }
                 }
                 
@@ -41,7 +50,7 @@ struct EcgWidgetLiveActivity: Widget {
                 .buttonStyle(.plain)
             }
             .padding()
-            .activityBackgroundTint(Color(.systemBackground).opacity(0.8))
+            .activityBackgroundTint(Color.black.opacity(0.8))
             .activitySystemActionForegroundColor(Color.orange)
             
         } dynamicIsland: { context in
@@ -49,11 +58,11 @@ struct EcgWidgetLiveActivity: Widget {
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     Label("\(context.state.currentHR) BPM", systemImage: "waveform.path.ecg")
-                        .foregroundColor(.red)
+                        .foregroundColor(hrZoneColor(context.state.currentHRZone))
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.isEventRecording ? "EVENT" : "ECG")
-                        .foregroundColor(.orange)
+                    Text(context.state.isEventRecording ? "EVENT" : "Z: \(hrZoneLabel(context.state.currentHRZone))")
+                        .foregroundColor(context.state.isEventRecording ? .orange : hrZoneColor(context.state.currentHRZone))
                         .bold()
                 }
                 DynamicIslandExpandedRegion(.bottom) {
@@ -73,6 +82,27 @@ struct EcgWidgetLiveActivity: Widget {
             } minimal: {
                 Image(systemName: "waveform.path.ecg").foregroundColor(.red)
             }
+        }
+    }
+    
+    private func hrZoneLabel(_ zone: Int) -> String {
+        switch zone {
+        case 5: return "Z5"
+        case 4: return "Z4"
+        case 3: return "Z3"
+        case 2: return "Z2"
+        case 1: return "Z1"
+        default: return "Rest"
+        }
+    }
+    
+    private func hrZoneColor(_ zone: Int) -> Color {
+        switch zone {
+        case 5: return .red
+        case 4: return .orange
+        case 3: return .green
+        case 2: return .blue
+        default: return .gray
         }
     }
 }

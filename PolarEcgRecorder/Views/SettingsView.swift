@@ -4,10 +4,13 @@ struct SettingsView: View {
     @AppStorage("reportIdentification") private var reportIdentification: String = ""
     @AppStorage("livePreviewEnabled") private var livePreviewEnabled: Bool = true
     @AppStorage("preventSleep") private var preventSleep: Bool = false
-    @AppStorage("realTimeExtrasystoleDetection") private var rtDetectionEnabled: Bool = false
-    @AppStorage("rtUseAIDetection") private var rtUseAIDetection: Bool = true
-    @AppStorage("beepOnExtrasystole") private var beepOnExtrasystole: Bool = true
+    @AppStorage("userMaxHR") private var userMaxHR: Int = 190
+    @AppStorage("widgetUpdateInterval") private var widgetUpdateInterval: Int = 15
+    @AppStorage("powerlineFilterMode") private var powerlineFilterMode: Int = 0
+    @AppStorage("corruptedPacketHandling") private var corruptedPacketHandling: Int = 0
+    @AppStorage("showPopupHelp") private var showPopupHelp: Bool = true
     
+    @State private var showingCorruptPacketInfo = false
     var body: some View {
         Form {
             Section(header: Text("PDF Report Settings"), footer: Text("This text will be printed in the header of your exported comprehensive PDF report.")) {
@@ -18,21 +21,59 @@ struct SettingsView: View {
                 Toggle("Live preview when not recording", isOn: $livePreviewEnabled)
             }
             
-            Section(header: Text("Display"), footer: Text("Prevents the iPhone screen from dimming and locking while the app is open.")) {
+            Section(header: Text("Display"), footer: Text("Prevents the iPhone screen from dimming/locking, and enables explanatory popups when holding down dashboard metrics.")) {
                 Toggle("Prevent sleep phone", isOn: $preventSleep)
+                Toggle("Popup Help (Long-Press)", isOn: $showPopupHelp)
             }
             
-            Section(header: Text("Real-time Detection"), footer: Text("Analyzes incoming ECG stream to detect premature beats. This runs locally on your device.")) {
-                Toggle("Detect Extrasystoles (PVC/PAC)", isOn: $rtDetectionEnabled)
-                if rtDetectionEnabled {
-                    Picker("Detection Method", selection: $rtUseAIDetection) {
-                        Text("AI Morphology Model").tag(true)
-                        Text("RR Interval Deviation").tag(false)
+            Section(header: Text("Athlete Profile"), footer: Text("Configure your maximum heart rate to accurately calculate HR zones and track your sports performance.")) {
+                Stepper("Maximum Heart Rate: \(userMaxHR) BPM", value: $userMaxHR, in: 100...220, step: 1)
+            }
+            
+            Section(header: Text("Widget Settings"), footer: Text("Set how often the Apple Watch / iPhone widget updates the current heart rate and zone. More frequent updates may consume more battery.")) {
+                Picker("Update Interval", selection: $widgetUpdateInterval) {
+                    Text("5 seconds").tag(5)
+                    Text("10 seconds").tag(10)
+                    Text("15 seconds").tag(15)
+                    Text("30 seconds").tag(30)
+                }
+            }
+            
+            Section(header: Text("Signal Processing"), footer: Text("Applies a notch filter to remove electrical mains interference. At 130 Hz, 60 Hz noise aliases directly into the QRS frequency band (~10 Hz).")) {
+                Picker("Powerline Filter", selection: $powerlineFilterMode) {
+                    Text("Off").tag(0)
+                    Text("50 Hz (Europe/Asia)").tag(1)
+                    Text("60 Hz (Americas)").tag(2)
+                }
+            }
+            
+            Section(header: Text("Advanced"), footer: Text("Determines how the app handles corrupted samples (e.g., when the Bluetooth connection is poor).")) {
+                HStack {
+                    Picker("Corrupt Packet Handling", selection: $corruptedPacketHandling) {
+                        Text("Store + Flag (Recommended)").tag(0)
+                        Text("Drop Silently").tag(1)
+                        Text("Interpolate").tag(2)
                     }
-                    .pickerStyle(.segmented)
-                    .padding(.vertical, 4)
                     
-                    Toggle("Beep on detection", isOn: $beepOnExtrasystole)
+                    Button(action: { showingCorruptPacketInfo = true }) {
+                        Image(systemName: "info.circle")
+                            .foregroundColor(.blue)
+                    }
+                    .buttonStyle(.borderless)
+                    .popover(isPresented: $showingCorruptPacketInfo) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Corrupt Packet Handling")
+                                .font(.headline)
+                            Text("When the Bluetooth connection degrades, some ECG samples may arrive corrupted.")
+                            Text("• **Store + Flag**: Writes them to the CSV with a CORRUPT marker but excludes them from real-time analysis.")
+                            Text("• **Drop**: Discards them entirely.")
+                            Text("• **Interpolate**: Replaces them with the last valid value.")
+                            Button("Close") { showingCorruptPacketInfo = false }
+                                .padding(.top, 5)
+                        }
+                        .padding()
+                        .frame(maxWidth: 300)
+                    }
                 }
             }
             

@@ -1,10 +1,39 @@
 import SwiftUI
 
 struct DashboardView: View {
-    @StateObject private var polarManager = PolarManager.shared
+    @ObservedObject private var polarManager = PolarManager.shared
     @StateObject private var eventState   = EventState()
+    @AppStorage("showPopupHelp") private var showPopupHelp: Bool = true
+    @State private var activeHelpItem: HelpItem? = nil
+
+    enum HelpItem: Identifiable {
+        case rmssd, rr, hrvStatus, hrZone
+        var id: Self { self }
+        
+        var title: String {
+            switch self {
+            case .rmssd: return "RMSSD (HRV)"
+            case .rr: return "RR Interval"
+            case .hrvStatus: return "HRV Status"
+            case .hrZone: return "HR Zone"
+            }
+        }
+        
+        var description: String {
+            switch self {
+            case .rmssd:
+                return "Root Mean Square of Successive Differences. The primary time-domain index of heart rate variability (HRV) reflecting parasympathetic (vagus nerve) activity. Higher values typically indicate better recovery and lower stress."
+            case .rr:
+                return "The time duration between two consecutive heartbeats (R-peaks on the ECG) in milliseconds. This value naturally fluctuates beat-by-beat."
+            case .hrvStatus:
+                return "A qualitative interpretation of your current RMSSD value. Indicates whether your HRV is Low (stress/fatigue), Normal (balanced), or High (excellent recovery)."
+            case .hrZone:
+                return "Your current Heart Rate Zone based on your maximum heart rate setting. (Z1: 50-60%, Z2: 60-70%, Z3: 70-80%, Z4: 80-90%, Z5: 90-100%)"
+            }
+        }
+    }
+
     @AppStorage("livePreviewEnabled") private var livePreviewEnabled: Bool = true
-    @AppStorage("realTimeExtrasystoleDetection") private var rtDetectionEnabled: Bool = false
 
     @State private var sessionStartTime: Date? = nil
 
@@ -35,19 +64,20 @@ struct DashboardView: View {
                 .background(RoundedRectangle(cornerRadius: 15).fill(Color(.systemGray6)))
                 .padding(.horizontal)
 
-                // ── HRV Stats row (visible only when data is present) ──────────────
                 if polarManager.isConnected {
                     HStack(spacing: 0) {
-                        if rtDetectionEnabled {
-                            HRVStatCell(
-                                icon: "exclamationmark.triangle.fill",
-                                iconColor: .orange,
-                                title: "PVC/PAC",
-                                value: "\(polarManager.rtExtrasystoleCount)",
-                                unit: ""
-                            )
-                            Divider().frame(height: 44)
+                        HRVStatCell(
+                            icon: "flame.fill",
+                            iconColor: currentHRZoneColor,
+                            title: "HR Zone",
+                            value: currentHRZoneLabel,
+                            unit: ""
+                        )
+                        .contentShape(Rectangle())
+                        .onLongPressGesture {
+                            if showPopupHelp { activeHelpItem = .hrZone }
                         }
+                        Divider().frame(height: 44)
                         
                         HRVStatCell(
                             icon: "waveform.path.ecg",
@@ -57,6 +87,10 @@ struct DashboardView: View {
                                    ? "\(Int(polarManager.currentRMSSD))" : "—",
                             unit: "ms"
                         )
+                        .contentShape(Rectangle())
+                        .onLongPressGesture {
+                            if showPopupHelp { activeHelpItem = .rmssd }
+                        }
                         Divider().frame(height: 44)
                         HRVStatCell(
                             icon: "timer",
@@ -66,6 +100,10 @@ struct DashboardView: View {
                                    ? "\(polarManager.lastRRInterval)" : "—",
                             unit: "ms"
                         )
+                        .contentShape(Rectangle())
+                        .onLongPressGesture {
+                            if showPopupHelp { activeHelpItem = .rr }
+                        }
                         Divider().frame(height: 44)
                         HRVStatCell(
                             icon: "chart.bar.fill",
@@ -74,6 +112,10 @@ struct DashboardView: View {
                             value: rmssdLabel,
                             unit: ""
                         )
+                        .contentShape(Rectangle())
+                        .onLongPressGesture {
+                            if showPopupHelp { activeHelpItem = .hrvStatus }
+                        }
                     }
                     .padding(.vertical, 10)
                     .background(RoundedRectangle(cornerRadius: 15).fill(Color(.systemGray6)))
@@ -121,10 +163,14 @@ struct DashboardView: View {
                             }
                             
                             if polarManager.connectionFailed {
-                                Text("Connection failed. If the H10 is paired in iOS Settings > Bluetooth, please 'Forget This Device' there and try again.")
+                                Text("Connection failed after 1 minute. If the H10 is paired in iOS Settings > Bluetooth, please select 'Forget This Device' there and try again.")
                                     .font(.caption)
-                                    .foregroundColor(.red)
+                                    .bold()
+                                    .foregroundColor(.white)
                                     .multilineTextAlignment(.center)
+                                    .padding(10)
+                                    .background(Color.red.opacity(0.9))
+                                    .cornerRadius(8)
                                     .padding(.horizontal)
                             }
                         }
@@ -190,6 +236,13 @@ struct DashboardView: View {
             .onAppear {
                 StorageManager.shared.eventState = eventState
             }
+            .alert(item: $activeHelpItem) { item in
+                Alert(
+                    title: Text(item.title),
+                    message: Text(item.description),
+                    dismissButton: .default(Text("OK"))
+                )
+            }
         }
     }
 
@@ -208,10 +261,33 @@ struct DashboardView: View {
         if v < 50 { return "Normal" }
         return "High"
     }
-
-
-
-    // MARK: - Session
+    
+    private var currentHRZonePercent: Double {
+        let maxHRSetting = UserDefaults.standard.integer(forKey: "userMaxHR")
+        let userMaxHR = maxHRSetting > 50 ? Double(maxHRSetting) : 190.0
+        return Double(polarManager.currentHR) / userMaxHR
+    }
+    
+    private var currentHRZoneColor: Color {
+        guard polarManager.currentHR > 0 else { return .gray }
+        let p = currentHRZonePercent
+        if p >= 0.90 { return .red }
+        if p >= 0.80 { return .orange }
+        if p >= 0.70 { return .green }
+        if p >= 0.60 { return .blue }
+        return .gray
+    }
+    
+    private var currentHRZoneLabel: String {
+        guard polarManager.currentHR > 0 else { return "—" }
+        let p = currentHRZonePercent
+        if p >= 0.90 { return "Z5" }
+        if p >= 0.80 { return "Z4" }
+        if p >= 0.70 { return "Z3" }
+        if p >= 0.60 { return "Z2" }
+        if p >= 0.50 { return "Z1" }
+        return "Rest"
+    }    // MARK: - Session
     private func startSession() {
         polarManager.startStreaming()
         StorageManager.shared.startNewSession()   // single authoritative call

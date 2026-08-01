@@ -72,6 +72,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
 struct PolarEcgRecorderApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @AppStorage("preventSleep") private var preventSleep: Bool = false
+    @Environment(\.scenePhase) var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -82,6 +83,17 @@ struct PolarEcgRecorderApp: App {
                 .onChange(of: preventSleep) { _, newValue in
                     UIApplication.shared.isIdleTimerDisabled = newValue
                 }
+                .onChange(of: scenePhase) { _, newPhase in
+                    switch newPhase {
+                    case .background:
+                        PolarManager.shared.pauseUIUpdates()
+                    case .active:
+                        PolarManager.shared.resumeUIUpdates()
+                    default:
+                        break
+                    }
+                }
         }
     }
 }
+

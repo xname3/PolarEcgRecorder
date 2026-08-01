@@ -4,12 +4,14 @@ import Foundation
 public struct ECGSample { 
     public let timestamp: UInt64
     public let microVolts: Int32
-    public let isEvent: Bool 
+    public let isEvent: Bool
+    public let isCorrupt: Bool
     
-    public init(timestamp: UInt64, microVolts: Int32, isEvent: Bool) {
+    public init(timestamp: UInt64, microVolts: Int32, isEvent: Bool, isCorrupt: Bool = false) {
         self.timestamp = timestamp
         self.microVolts = microVolts
         self.isEvent = isEvent
+        self.isCorrupt = isCorrupt
     }
 }
 

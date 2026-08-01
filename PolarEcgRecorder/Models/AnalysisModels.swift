@@ -3,8 +3,6 @@ import UIKit
 
 public enum AnomalyType: String {
     case dropout = "Pause (>1.5s)"
-    case pvc = "Ventricular Extrasystole (PVC)"
-    case abnormal = "Abnormal Beat (PAC/Other)"
 }
 
 public struct AnomalyEvent: Identifiable {
@@ -47,8 +45,10 @@ public struct SessionSummary {
     public let minHRBpm: Double
     public let maxHRBpm: Double
     public let avgHRBpm: Double
+    public let warnings: [String]
+    public let hrZonesTime: [TimeInterval]   // 5 zones (Zone 1 to 5)
     
-    public init(totalBeats: Int, artifactPercent: Double, pNN50: Double, tachycardiaBurden: Double, bradycardiaBurden: Double, anomalies: [AnomalyEvent], snippets: [EventSnippet], minHRBpm: Double, maxHRBpm: Double, avgHRBpm: Double) {
+    public init(totalBeats: Int, artifactPercent: Double, pNN50: Double, tachycardiaBurden: Double, bradycardiaBurden: Double, anomalies: [AnomalyEvent], snippets: [EventSnippet], minHRBpm: Double, maxHRBpm: Double, avgHRBpm: Double, warnings: [String] = [], hrZonesTime: [TimeInterval] = [0, 0, 0, 0, 0]) {
         self.totalBeats = totalBeats
         self.artifactPercent = artifactPercent
         self.pNN50 = pNN50
@@ -59,5 +59,7 @@ public struct SessionSummary {
         self.minHRBpm = minHRBpm
         self.maxHRBpm = maxHRBpm
         self.avgHRBpm = avgHRBpm
+        self.warnings = warnings
+        self.hrZonesTime = hrZonesTime
     }
 }

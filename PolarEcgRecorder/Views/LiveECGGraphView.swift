@@ -89,11 +89,19 @@ struct LiveECGGraphView: View {
             let targetConsume = max(4, Int(ceil(Double(incomingPoints.count) / 10.0)))
             let toConsume = min(incomingPoints.count, targetConsume)
             
-            for _ in 0..<toConsume {
-                let v = incomingPoints.removeFirst()
+            // PERF-1: Single O(N) removal instead of N × O(N) removeFirst() calls
+            let batch = Array(incomingPoints.prefix(toConsume))
+            incomingPoints.removeFirst(toConsume)
+            
+            for v in batch {
                 ecgBuffer[writeIndex] = v
-                for gap in 1...44 { ecgBuffer[(writeIndex + gap) % maxChartPoints] = nil }
                 writeIndex = (writeIndex + 1) % maxChartPoints
+            }
+            
+            // PERF-2: Clear gap ahead once per batch instead of per sample
+            let gapSize = 44
+            for gap in 0..<gapSize {
+                ecgBuffer[(writeIndex + gap) % maxChartPoints] = nil
             }
         }
     }

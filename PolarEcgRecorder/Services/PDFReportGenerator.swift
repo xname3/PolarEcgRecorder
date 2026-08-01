@@ -16,7 +16,7 @@ public class PDFReportGenerator {
             var hrv = ECGAnalyzer.parseHRV(group.hrvURL)
             
             do {
-                try ECGAnalyzer.validateDataIntegrity(ecg: &ecg, hr: &hr, hrv: &hrv)
+                _ = try ECGAnalyzer.validateDataIntegrity(ecg: &ecg, hr: &hr, hrv: &hrv)
             } catch {
                 DispatchQueue.main.async { completion(.failure(error)) }
                 return
@@ -38,13 +38,16 @@ public class PDFReportGenerator {
 
         // ── Stats ────────────────────────────────────────────────────────────
         let bpms    = hr.map  { Double($0.bpm) }
-        let rmssds  = hrv.map { $0.rmssd }.filter { $0 > 0 }
+        let rollingRmssds = hrv.map { $0.rmssd }.filter { $0 > 0 }
         let avgHR   = bpms.isEmpty   ? 0.0 : bpms.reduce(0,+)   / Double(bpms.count)
         let minHR   = bpms.min()  ?? 0
         let maxHR   = bpms.max()  ?? 0
-        let avgHRV  = rmssds.isEmpty ? 0.0 : rmssds.reduce(0,+) / Double(rmssds.count)
-        let minHRV  = rmssds.min() ?? 0
-        let maxHRV  = rmssds.max() ?? 0
+        
+        let allRR   = hrv.flatMap { $0.rrIntervals }
+        let globalHRV = PolarManager.calculateRMSSD(allRR)
+        
+        let minHRV  = rollingRmssds.min() ?? 0
+        let maxHRV  = rollingRmssds.max() ?? 0
         let duration: TimeInterval = {
             guard let a = hr.first?.timestamp, let b = hr.last?.timestamp else { return 0 }
             return Double(b - a) / 1000.0
@@ -118,7 +121,7 @@ public class PDFReportGenerator {
                 ("Avg HR",           fmtD(avgHR, dec: 0), "BPM"),
                 ("Min HR",           "\(Int(minHR))",     "BPM"),
                 ("Max HR",           "\(Int(maxHR))",     "BPM"),
-                ("Avg RMSSD",        avgHRV > 0 ? fmtD(avgHRV) : "N/A", "ms"),
+                ("Global RMSSD",     globalHRV > 0 ? fmtD(globalHRV) : "N/A", "ms"),
                 ("Min RMSSD",        minHRV > 0 ? fmtD(minHRV) : "N/A", "ms"),
                 ("Max RMSSD",        maxHRV > 0 ? fmtD(maxHRV) : "N/A", "ms"),
                 ("Events Found",     "\(combinedEvents.count)", "")            ]
@@ -133,17 +136,37 @@ public class PDFReportGenerator {
                 ("pNN50",             fmtD(summary.pNN50) + "%",           "HRV index"),
                 ("Tachy Burden",      fmtD(summary.tachycardiaBurden) + "%", ">100 bpm"),
                 ("Brady Burden",      fmtD(summary.bradycardiaBurden) + "%", "<50 bpm"),
-                ("AI Anomalies",      "\(summary.anomalies.count)",        "detected"),
+                ("Anomalies",         "\(summary.anomalies.count)",        "detected"),
             ]
             y = drawStatsGrid(stats: ecgStats, ctx: cgc, y: y, x: M, cw: CW)
             y += 14
 
-            if avgHRV > 0 {
-                let interp = hrvInterpretation(avgHRV)
+            if globalHRV > 0 {
+                let interp = hrvInterpretation(globalHRV)
                 drawInfoBox(text: "HRV Interpretation: \(interp)",
-                            ctx: cgc, y: &y, x: M, w: CW, color: hrvColor(avgHRV))
+                            ctx: cgc, y: &y, x: M, w: CW, color: hrvColor(globalHRV))
                 y += 12
             }
+            
+            if !summary.warnings.isEmpty {
+                let warningText = "Data Integrity Warnings:\n" + summary.warnings.map { "• \($0)" }.joined(separator: "\n")
+                drawInfoBox(text: warningText, ctx: cgc, y: &y, x: M, w: CW, color: UIColor.systemOrange.withAlphaComponent(0.2))
+                y += 12
+            }
+            
+            // Stats grid — HR Zones
+            sectionTitle("Time in HR Zones", ctx: cgc, y: &y, x: M, w: CW)
+            let z = summary.hrZonesTime
+            let hrZonesStats: [(String, String, String)] = [
+                ("Zone 1 (50-60%)",  formatDuration(z[0]), ""),
+                ("Zone 2 (60-70%)",  formatDuration(z[1]), ""),
+                ("Zone 3 (70-80%)",  formatDuration(z[2]), ""),
+                ("Zone 4 (80-90%)",  formatDuration(z[3]), ""),
+                ("Zone 5 (90-100%)", formatDuration(z[4]), ""),
+                ("", "", "")
+            ]
+            y = drawStatsGrid(stats: hrZonesStats, ctx: cgc, y: y, x: M, cw: CW)
+            y += 14
 
             if hr.count > 1 {
                 sectionTitle("Heart Rate Trend", ctx: cgc, y: &y, x: M, w: CW)
@@ -597,5 +620,12 @@ public class PDFReportGenerator {
 
     private static func hrvColor(_ rmssd: Double) -> UIColor {
         rmssd < 20 ? .systemRed : rmssd < 50 ? .systemOrange : .systemGreen
+    }
+    
+    private static func formatDuration(_ duration: TimeInterval) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        return formatter.string(from: duration) ?? "0s"
     }
 }
