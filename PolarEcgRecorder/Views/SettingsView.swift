@@ -1,115 +1,137 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @AppStorage("reportIdentification") private var reportIdentification: String = ""
+    @Environment(\.appLocalization) private var localization
+
+    private var supportURL: URL {
+        let site = URL(string: "https://ecg-event-recorder.bold-mint-6720.chatgpt.site/")!
+        return localization.languageCode == "sk" ? site.appending(path: "sk/") : site
+    }
+
+    @AppStorage("promptSymptoms") private var promptSymptoms = true
+    @AppStorage("reportAveragingSeconds") private var averaging = 30
     @AppStorage("livePreviewEnabled") private var livePreviewEnabled: Bool = true
     @AppStorage("preventSleep") private var preventSleep: Bool = false
-    @AppStorage("userMaxHR") private var userMaxHR: Int = 190
+    @AppStorage("preventLandscapeSleep") private var preventLandscapeSleep = false
     @AppStorage("widgetUpdateInterval") private var widgetUpdateInterval: Int = 15
-    @AppStorage("powerlineFilterMode") private var powerlineFilterMode: Int = 0
-    @AppStorage("corruptedPacketHandling") private var corruptedPacketHandling: Int = 0
-    @AppStorage("showPopupHelp") private var showPopupHelp: Bool = true
+    @AppStorage("appLanguage") private var language = "system"
+    @AppStorage("appTheme") private var theme = "system"
     
-    @State private var showingCorruptPacketInfo = false
+    @State private var showHelp = false
+
     var body: some View {
         Form {
-            Section(header: Text("PDF Report Settings"), footer: Text("This text will be printed in the header of your exported comprehensive PDF report.")) {
-                TextField("E.g. John Doe, +1 555-1234", text: $reportIdentification)
+            Section(localization.text("Language and appearance")) {
+                Picker(localization.text("App language"), selection: $language) {
+                    Text(localization.text("Follow system")).tag("system")
+                    Text(verbatim: "Slovenčina").tag("sk")
+                    Text(verbatim: "English").tag("en")
+                }
+                .accessibilityIdentifier("settings.language")
+                Picker(localization.text("Color theme"), selection: $theme) {
+                    Text(localization.text("Automatic")).tag("system")
+                    Text(localization.text("Light")).tag("light")
+                    Text(localization.text("Dark")).tag("dark")
+                }
+                .accessibilityIdentifier("settings.theme")
+            }
+            Section(header: Text(localization.text("Dashboard")), footer: Text(localization.text("Live Preview continuously streams and draws ECG data even when you are not recording. Hiding the preview reduces drawing work. ECG continues streaming to retain the 30 seconds before an event."))) {
+                Toggle(localization.text("Live preview when not recording"), isOn: $livePreviewEnabled)
             }
             
-            Section(header: Text("Dashboard"), footer: Text("Live Preview continuously streams and draws ECG data even when you are not recording. Disabling this saves significant battery on both the iPhone and the Polar sensor.")) {
-                Toggle("Live preview when not recording", isOn: $livePreviewEnabled)
+            Section(header: Text(localization.text("Display")), footer: Text(localization.text("The first option applies throughout the app. The second keeps the screen awake only while monitoring live ECG in landscape. Recording can continue with the screen locked."))) {
+                Toggle(localization.text("Keep screen awake"), isOn: $preventSleep)
+                Toggle(localization.text("Keep awake for landscape ECG"), isOn: $preventLandscapeSleep)
+                    .accessibilityIdentifier("settings.landscapeAwake")
+                    .disabled(preventSleep)
             }
             
-            Section(header: Text("Display"), footer: Text("Prevents the iPhone screen from dimming/locking, and enables explanatory popups when holding down dashboard metrics.")) {
-                Toggle("Prevent sleep phone", isOn: $preventSleep)
-                Toggle("Popup Help (Long-Press)", isOn: $showPopupHelp)
+            ECGDisplaySettingsSection()
+            ConnectionSettingsSection()
+            Section(localization.text("Events and reports")) {
+                Toggle(localization.text("Ask after saving an event"), isOn: $promptSymptoms)
+                Stepper(localization.text("Average heart rate over \(averaging) s"), value: $averaging, in: 15...60)
             }
-            
-            Section(header: Text("Athlete Profile"), footer: Text("Configure your maximum heart rate to accurately calculate HR zones and track your sports performance.")) {
-                Stepper("Maximum Heart Rate: \(userMaxHR) BPM", value: $userMaxHR, in: 100...220, step: 1)
+            AccessSettingsSection()
+            Section {
+                NavigationLink {
+                    PrivateContent { StorageSettingsView() }
+                } label: {
+                    Label(localization.text("Storage and personal backups"), systemImage: "externaldrive")
+                }
             }
-            
-            Section(header: Text("Widget Settings"), footer: Text("Set how often the Apple Watch / iPhone widget updates the current heart rate and zone. More frequent updates may consume more battery.")) {
-                Picker("Update Interval", selection: $widgetUpdateInterval) {
-                    Text("5 seconds").tag(5)
-                    Text("10 seconds").tag(10)
-                    Text("15 seconds").tag(15)
-                    Text("30 seconds").tag(30)
+
+            Section(header: Text(localization.text("Lock Screen activity")), footer: Text(localization.text("iOS may delay heart rate updates or end the Live Activity. Open the app to check the current status."))) {
+                Picker(localization.text("Update Interval"), selection: $widgetUpdateInterval) {
+                    Text(localization.text("5 seconds")).tag(5)
+                    Text(localization.text("10 seconds")).tag(10)
+                    Text(localization.text("15 seconds")).tag(15)
+                    Text(localization.text("30 seconds")).tag(30)
                 }
             }
             
-            Section(header: Text("Signal Processing"), footer: Text("Applies a notch filter to remove electrical mains interference. At 130 Hz, 60 Hz noise aliases directly into the QRS frequency band (~10 Hz).")) {
-                Picker("Powerline Filter", selection: $powerlineFilterMode) {
-                    Text("Off").tag(0)
-                    Text("50 Hz (Europe/Asia)").tag(1)
-                    Text("60 Hz (Americas)").tag(2)
-                }
+            Section(localization.text("ECG recording")) {
+                Button(localization.text("Understanding ECG, HR and RMSSD")) { showHelp = true }
+                Text(localization.text("Recordings and exports are created on this iPhone. The app records ECG and your observations; it does not classify heart rhythms."))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
-            
-            Section(header: Text("Advanced"), footer: Text("Determines how the app handles corrupted samples (e.g., when the Bluetooth connection is poor).")) {
-                HStack {
-                    Picker("Corrupt Packet Handling", selection: $corruptedPacketHandling) {
-                        Text("Store + Flag (Recommended)").tag(0)
-                        Text("Drop Silently").tag(1)
-                        Text("Interpolate").tag(2)
-                    }
-                    
-                    Button(action: { showingCorruptPacketInfo = true }) {
-                        Image(systemName: "info.circle")
-                            .foregroundColor(.blue)
-                    }
-                    .buttonStyle(.borderless)
-                    .popover(isPresented: $showingCorruptPacketInfo) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Corrupt Packet Handling")
-                                .font(.headline)
-                            Text("When the Bluetooth connection degrades, some ECG samples may arrive corrupted.")
-                            Text("• **Store + Flag**: Writes them to the CSV with a CORRUPT marker but excludes them from real-time analysis.")
-                            Text("• **Drop**: Discards them entirely.")
-                            Text("• **Interpolate**: Replaces them with the last valid value.")
-                            Button("Close") { showingCorruptPacketInfo = false }
-                                .padding(.top, 5)
-                        }
-                        .padding()
-                        .frame(maxWidth: 300)
-                    }
-                }
-            }
-            
-            Section(header: Text("Legal & Privacy")) {
+
+            Section(header: Text(localization.text("About your data"))) {
                 NavigationLink(destination: DisclaimerView()) {
                     HStack {
                         Image(systemName: "hand.raised.fill")
                             .foregroundColor(.orange)
-                        Text("Disclaimer & Privacy Policy")
+                        Text(localization.text("Recording limits & privacy"))
                     }
                 }
+                Link(localization.text("Full privacy policy"), destination: supportURL.appending(path: "privacy/"))
+                Link(localization.text("App support"), destination: supportURL)
+                NavigationLink(localization.text("Third-party licenses")) { LicenseNoticesView() }
             }
         }
-        .navigationTitle("Settings")
+        .sheet(isPresented: $showHelp) { MeasurementHelpView() }
+        .tint(.recorderTint)
+        .navigationTitle(localization.text("Settings"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct LicenseNoticesView: View {
+    @Environment(\.appLocalization) private var localization
+    private static let notices = Bundle.main.url(forResource: "ThirdPartyNotices", withExtension: "txt")
+        .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: Self.notices ?? localization.text("License text unavailable"))
+                .font(.footnote)
+                .textSelection(.enabled)
+                .padding()
+        }
+        .navigationTitle(localization.text("Third-party licenses"))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
 struct DisclaimerView: View {
+    @Environment(\.appLocalization) private var localization
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Group {
-                    Text("Medical Disclaimer")
+                    Text(localization.text("Medical Disclaimer"))
                         .font(.title3.bold())
                         .foregroundColor(.primary)
                     
-                    Text("This application is for informational, fitness, and educational purposes only. It is designed to work with the Polar H10 heart rate sensor, which functions as a single-lead ECG monitor.")
+                    Text(localization.text("This application is for informational, fitness, and educational purposes only. It is designed to work with the Polar H10 heart rate sensor, which provides a single ECG channel via the Polar SDK."))
                         .font(.body)
                         .foregroundColor(.secondary)
                     
-                    Text("This app does NOT replace professional medical advice, clinical diagnosis, treatment, or hospital-grade ECG equipment. It cannot detect heart attacks (myocardial infarction), heart failure, stroke, or any acute cardiac emergencies.")
+                    Text(localization.text("This app does NOT replace professional medical advice, clinical diagnosis, treatment, or hospital-grade ECG equipment. It cannot detect heart attacks (myocardial infarction), heart failure, stroke, or any acute cardiac emergencies."))
                         .font(.body)
                         .foregroundColor(.secondary)
                     
-                    Text("If you feel unwell, experience chest pain, shortness of breath, pressure, or any symptoms you attribute to your heart, please seek immediate emergency medical care.")
+                    Text(localization.text("If you feel unwell, experience chest pain, shortness of breath, pressure, or any symptoms you attribute to your heart, please seek immediate emergency medical care."))
                         .font(.body)
                         .foregroundColor(.secondary)
                 }
@@ -117,22 +139,22 @@ struct DisclaimerView: View {
                 Divider()
                 
                 Group {
-                    Text("Data Privacy Policy")
+                    Text(localization.text("Data Privacy Policy"))
                         .font(.title3.bold())
                         .foregroundColor(.primary)
                     
-                    Text("Your privacy is absolute. All recorded ECG, Heart Rate (HR), and HRV data are processed and stored strictly locally on your device in CSV format.")
+                    Text(localization.text("Recorded ECG, heart rate, RR intervals, and event markers are stored in this app on your device. Processing and PDF/EDF+ generation run locally."))
                         .font(.body)
                         .foregroundColor(.secondary)
                     
-                    Text("No personal information, health telemetry, or physiological records are ever transmitted to external servers, cloud databases, or shared with third parties. You have total and exclusive control over your files.")
+                    Text(localization.text("This app has no upload service. Files leave the app when you choose to share or export them. Device backups and the destination you select for sharing are governed by your system and service settings."))
                         .font(.body)
                         .foregroundColor(.secondary)
                 }
             }
             .padding()
         }
-        .navigationTitle("Disclaimer & Privacy")
+        .navigationTitle(localization.text("Disclaimer & Privacy"))
         .navigationBarTitleDisplayMode(.inline)
     }
 }

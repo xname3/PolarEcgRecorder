@@ -5,104 +5,88 @@ import SwiftUI
 struct EcgWidgetLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: EcgActivityAttributes.self) { context in
-            // Lock Screen UI
-            VStack(spacing: 12) {
-                HStack {
+            let display = ActivityDisplay(context)
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
                     Image(systemName: "waveform.path.ecg")
-                        .foregroundColor(.red)
                         .font(.title2)
-                    VStack(alignment: .leading) {
-                        Text("Polar ECG Recorder")
-                            .font(.headline)
-                        Text(context.state.isEventRecording ? "Recording event..." : "Monitoring active")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+                        .foregroundStyle(display.ready ? Color.mint : Color.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(display.localization.text("ECG Event Recorder")).font(.headline)
+                        Text(display.status).font(.subheadline).foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    if context.state.currentHR > 0 {
-                        VStack(alignment: .trailing) {
-                            Text("\(context.state.currentHR) BPM")
-                                .font(.title.bold())
-                                .foregroundColor(hrZoneColor(context.state.currentHRZone))
-                            Text("Zone: \(hrZoneLabel(context.state.currentHRZone))")
-                                .font(.caption.bold())
-                                .foregroundColor(hrZoneColor(context.state.currentHRZone))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(hrZoneColor(context.state.currentHRZone).opacity(0.2))
-                                .cornerRadius(4)
-                        }
-                    }
+                    Spacer(minLength: 0)
+                    Text(display.heartRate)
+                        .font(.title3.bold().monospacedDigit())
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .layoutPriority(1)
                 }
-                
-                Button(intent: MarkEventIntent()) {
-                    HStack {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text("Mark Event")
-                    }
-                    .font(.headline)
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(Color.orange)
-                    .cornerRadius(8)
-                }
-                .buttonStyle(.plain)
+                EventButton(display: display)
             }
             .padding()
-            .activityBackgroundTint(Color.black.opacity(0.8))
-            .activitySystemActionForegroundColor(Color.orange)
-            
+            .foregroundStyle(.white)
+            .activityBackgroundTint(.black.opacity(0.92))
+            .activitySystemActionForegroundColor(.mint)
         } dynamicIsland: { context in
-            // Dynamic Island layout
-            DynamicIsland {
+            let display = ActivityDisplay(context)
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label("\(context.state.currentHR) BPM", systemImage: "waveform.path.ecg")
-                        .foregroundColor(hrZoneColor(context.state.currentHRZone))
+                    Label(display.heartRate, systemImage: "heart.fill")
+                        .monospacedDigit().foregroundStyle(.mint)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.isEventRecording ? "EVENT" : "Z: \(hrZoneLabel(context.state.currentHRZone))")
-                        .foregroundColor(context.state.isEventRecording ? .orange : hrZoneColor(context.state.currentHRZone))
-                        .bold()
+                    Text(display.status).font(.caption).multilineTextAlignment(.trailing)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    Button(intent: MarkEventIntent()) {
-                        Text("Mark Event")
-                            .bold()
-                            .padding(.vertical, 4)
-                            .frame(maxWidth: .infinity)
-                            .background(Color.orange)
-                            .cornerRadius(8)
-                    }
+                    EventButton(display: display)
                 }
             } compactLeading: {
-                Image(systemName: "waveform.path.ecg").foregroundColor(.red)
+                Image(systemName: display.symbol).foregroundStyle(display.tint)
             } compactTrailing: {
-                Text("\(context.state.currentHR)")
+                Text(display.compactRate).monospacedDigit()
             } minimal: {
-                Image(systemName: "waveform.path.ecg").foregroundColor(.red)
+                Image(systemName: display.symbol).foregroundStyle(display.tint)
             }
         }
     }
-    
-    private func hrZoneLabel(_ zone: Int) -> String {
-        switch zone {
-        case 5: return "Z5"
-        case 4: return "Z4"
-        case 3: return "Z3"
-        case 2: return "Z2"
-        case 1: return "Z1"
-        default: return "Rest"
+
+    private struct EventButton: View {
+        let display: ActivityDisplay
+
+        var body: some View {
+            Button(intent: MarkEventIntent()) {
+                Label(display.label, systemImage: "flag.fill")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+                    .foregroundStyle(display.ready ? Color.black : Color.secondary)
+                    .background(display.ready ? Color.mint : Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(!display.ready)
         }
     }
-    
-    private func hrZoneColor(_ zone: Int) -> Color {
-        switch zone {
-        case 5: return .red
-        case 4: return .orange
-        case 3: return .green
-        case 2: return .blue
-        default: return .gray
-        }
+}
+
+private struct ActivityDisplay {
+    let localization: AppLocalization
+    let ready: Bool
+    let status: String
+    let capturing: Bool
+    let rate: Int?
+
+    init(_ context: ActivityViewContext<EcgActivityAttributes>) {
+        let language = AppLocalization(language: context.state.languageCode)
+        localization = language
+        ready = !context.isStale && context.state.canMarkEvent
+        capturing = ready && context.state.isEventRecording
+        status = context.isStale
+            ? language.text("Update delayed · open app")
+            : context.state.recordingStatus
+        rate = !context.isStale && context.state.currentHR > 0 ? context.state.currentHR : nil
     }
+
+    var symbol: String { ready ? (capturing ? "flag.fill" : "waveform.path.ecg") : "waveform.slash" }
+    var tint: Color { ready ? (capturing ? .orange : .mint) : .secondary }
+    var compactRate: String { rate.map(String.init) ?? "—" }
+    var heartRate: String { rate.map { localization.text("\($0) bpm") } ?? localization.text("HR —") }
+    var label: String { capturing ? localization.text("Mark another event") : localization.text("Mark Event") }
 }

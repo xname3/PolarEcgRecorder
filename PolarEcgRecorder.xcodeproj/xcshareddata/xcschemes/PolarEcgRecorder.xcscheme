@@ -29,6 +29,28 @@
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
       shouldUseLaunchSchemeArgsEnv = "YES"
       shouldAutocreateTestPlan = "YES">
+      <Testables>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "04DF0A642FEFB01B005104BD"
+               BuildableName = "PolarEcgRecorderTests.xctest"
+               BlueprintName = "PolarEcgRecorderTests"
+               ReferencedContainer = "container:PolarEcgRecorder.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "04DF0A6E2FEFB01B005104BD"
+               BuildableName = "PolarEcgRecorderUITests.xctest"
+               BlueprintName = "PolarEcgRecorderUITests"
+               ReferencedContainer = "container:PolarEcgRecorder.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+      </Testables>
    </TestAction>
    <LaunchAction
       buildConfiguration = "Debug"

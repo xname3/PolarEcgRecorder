@@ -8,12 +8,16 @@
 
 /* Begin PBXBuildFile section */
 		04DF0A9A2FEFBDEA005104BD /* PolarBleSdk in Frameworks */ = {isa = PBXBuildFile; productRef = 04DF0A992FEFBDEA005104BD /* PolarBleSdk */; };
-		04DF0A9D2FEFC051005104BD /* RxSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 04DF0A9C2FEFC051005104BD /* RxSwift */; };
 		18038BC8267862AD6B897483 /* EcgActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E08388E406AA9F1E14C4D40 /* EcgActivityAttributes.swift */; };
-		41BB5AA8653133408AEF0599 /* EcgWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 84C329212365078CD2A56059 /* EcgWidget.appex */; };
+		41BB5AA8653133408AEF0599 /* EcgWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 84C329212365078CD2A56059 /* EcgWidget.appex */; };
 		55C30CB4F00ECF9F9FE172BF /* MarkEventIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCA2D4C6BBC1FFD400512A7 /* MarkEventIntent.swift */; };
+		A10914EC6000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A10914EC6000000000000002 /* Localizable.xcstrings */; };
+		A10914EC6000000000000003 /* AppLocalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10914EC6000000000000005 /* AppLocalization.swift */; };
+		A10914EC6000000000000004 /* AppLocalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10914EC6000000000000005 /* AppLocalization.swift */; };
+		A10914EC6000000000000006 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A10914EC6000000000000007 /* PrivacyInfo.xcprivacy */; };
 		B63AD4C0DC10DC3C0AE3749F /* EcgWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CF0CCB1F725B966D5D9C386 /* EcgWidgetBundle.swift */; };
 		C61225D327E6F95DE43EDE82 /* EcgWidgetLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00F6A292B97E86738324A346 /* EcgWidgetLiveActivity.swift */; };
+		D7F04F22C12249179A700001 /* MarkEventIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCA2D4C6BBC1FFD400512A7 /* MarkEventIntent.swift */; };
 		E2C55C12F13D2423BF4022DD /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A7E2EAEEA7911FC75A0D1E4F /* Foundation.framework */; };
 		FBD8EB2A59BE2524EEC711E3 /* EcgActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E08388E406AA9F1E14C4D40 /* EcgActivityAttributes.swift */; };
 /* End PBXBuildFile section */
@@ -43,15 +47,15 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
-		BB91F276F6BCBDDB5F4D690C /* Embed App Extensions */ = {
+		BB91F276F6BCBDDB5F4D690C /* Embed Foundation Extensions */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				41BB5AA8653133408AEF0599 /* EcgWidget.appex in Embed App Extensions */,
+				41BB5AA8653133408AEF0599 /* EcgWidget.appex in Embed Foundation Extensions */,
 			);
-			name = "Embed App Extensions";
+			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXCopyFilesBuildPhase section */
@@ -65,6 +69,9 @@
 		4E08388E406AA9F1E14C4D40 /* EcgActivityAttributes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = EcgActivityAttributes.swift; sourceTree = "<group>"; };
 		84C329212365078CD2A56059 /* EcgWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = EcgWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		9CCA2D4C6BBC1FFD400512A7 /* MarkEventIntent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MarkEventIntent.swift; sourceTree = "<group>"; };
+		A10914EC6000000000000002 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; name = Localizable.xcstrings; path = PolarEcgRecorder/Resources/Localizable.xcstrings; sourceTree = SOURCE_ROOT; };
+		A10914EC6000000000000005 /* AppLocalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLocalization.swift; sourceTree = "<group>"; };
+		A10914EC6000000000000007 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		A7E2EAEEA7911FC75A0D1E4F /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 /* End PBXFileReference section */
 
@@ -91,7 +98,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				04DF0A9D2FEFC051005104BD /* RxSwift in Frameworks */,
 				04DF0A9A2FEFBDEA005104BD /* PolarBleSdk in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -163,9 +169,12 @@
 		A561F7532E495C946F39DFFE /* EcgWidget */ = {
 			isa = PBXGroup;
 			children = (
+				A10914EC6000000000000002 /* Localizable.xcstrings */,
 				3CF0CCB1F725B966D5D9C386 /* EcgWidgetBundle.swift */,
 				00F6A292B97E86738324A346 /* EcgWidgetLiveActivity.swift */,
 				9CCA2D4C6BBC1FFD400512A7 /* MarkEventIntent.swift */,
+				A10914EC6000000000000005 /* AppLocalization.swift */,
+				A10914EC6000000000000007 /* PrivacyInfo.xcprivacy */,
 				4E08388E406AA9F1E14C4D40 /* EcgActivityAttributes.swift */,
 			);
 			path = EcgWidget;
@@ -181,7 +190,7 @@
 				04DF0A522FEFB01A005104BD /* Sources */,
 				04DF0A532FEFB01A005104BD /* Frameworks */,
 				04DF0A542FEFB01A005104BD /* Resources */,
-				BB91F276F6BCBDDB5F4D690C /* Embed App Extensions */,
+				BB91F276F6BCBDDB5F4D690C /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
@@ -194,7 +203,6 @@
 			name = PolarEcgRecorder;
 			packageProductDependencies = (
 				04DF0A992FEFBDEA005104BD /* PolarBleSdk */,
-				04DF0A9C2FEFC051005104BD /* RxSwift */,
 			);
 			productName = PolarEcgRecorder;
 			productReference = 04DF0A562FEFB01A005104BD /* PolarEcgRecorder.app */;
@@ -267,7 +275,7 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 2660;
-				LastUpgradeCheck = 2660;
+				LastUpgradeCheck = 2720;
 				TargetAttributes = {
 					04DF0A552FEFB01A005104BD = {
 						CreatedOnToolsVersion = 26.6;
@@ -287,13 +295,13 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				sk,
 				Base,
 			);
 			mainGroup = 04DF0A4D2FEFB01A005104BD;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				04DF0A982FEFBDEA005104BD /* XCRemoteSwiftPackageReference "polar-ble-sdk" */,
-				04DF0A9B2FEFC051005104BD /* XCRemoteSwiftPackageReference "RxSwift" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 04DF0A572FEFB01A005104BD /* Products */;
@@ -334,6 +342,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10914EC6000000000000001 /* Localizable.xcstrings in Resources */,
+				A10914EC6000000000000006 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -345,6 +355,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				FBD8EB2A59BE2524EEC711E3 /* EcgActivityAttributes.swift in Sources */,
+				D7F04F22C12249179A700001 /* MarkEventIntent.swift in Sources */,
+				A10914EC6000000000000003 /* AppLocalization.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -369,6 +381,7 @@
 				B63AD4C0DC10DC3C0AE3749F /* EcgWidgetBundle.swift in Sources */,
 				C61225D327E6F95DE43EDE82 /* EcgWidgetLiveActivity.swift in Sources */,
 				55C30CB4F00ECF9F9FE172BF /* MarkEventIntent.swift in Sources */,
+				A10914EC6000000000000004 /* AppLocalization.swift in Sources */,
 				18038BC8267862AD6B897483 /* EcgActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -400,6 +413,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
@@ -429,6 +443,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -449,10 +464,12 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.5;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MARKETING_VERSION = 1.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
@@ -463,6 +480,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
@@ -492,6 +510,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -506,9 +525,11 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.5;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MARKETING_VERSION = 1.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				VALIDATE_PRODUCT = YES;
 			};
@@ -520,17 +541,20 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 3RA6WSYD2R;
 				ENABLE_PREVIEWS = YES;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					ECGMorphologyClassifier.mlpackage,
+					RealTimeSignalProcessor.swift,
+				);
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "ECG Polar H10";
+				INFOPLIST_FILE = RecorderInfo.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "ECG Event Recorder";
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "App needs Bluetooth to connect Polar H10";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_NSSupportsLiveActivitiesFrequentUpdates = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
-				INFOPLIST_KEY_UIBackgroundModes = "bluetooth-central";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -538,15 +562,13 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorder;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -557,17 +579,20 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 3RA6WSYD2R;
 				ENABLE_PREVIEWS = YES;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					ECGMorphologyClassifier.mlpackage,
+					RealTimeSignalProcessor.swift,
+				);
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "ECG Polar H10";
+				INFOPLIST_FILE = RecorderInfo.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "ECG Event Recorder";
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "App needs Bluetooth to connect Polar H10";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_NSSupportsLiveActivitiesFrequentUpdates = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
-				INFOPLIST_KEY_UIBackgroundModes = "bluetooth-central";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -575,15 +600,13 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorder;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -593,18 +616,15 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "ECG Polar H10";
+				INFOPLIST_KEY_CFBundleDisplayName = "ECG Event Recorder";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorderTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PolarEcgRecorder.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PolarEcgRecorder";
 			};
@@ -615,18 +635,15 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "ECG Polar H10";
+				INFOPLIST_KEY_CFBundleDisplayName = "ECG Event Recorder";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorderTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PolarEcgRecorder.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PolarEcgRecorder";
 			};
@@ -636,17 +653,14 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "ECG Polar H10";
-				MARKETING_VERSION = 1.0;
+				INFOPLIST_KEY_CFBundleDisplayName = "ECG Event Recorder";
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorderUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = PolarEcgRecorder;
 			};
@@ -656,17 +670,14 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "ECG Polar H10";
-				MARKETING_VERSION = 1.0;
+				INFOPLIST_KEY_CFBundleDisplayName = "ECG Event Recorder";
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorderUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = PolarEcgRecorder;
 			};
@@ -679,7 +690,7 @@
 				DEVELOPMENT_TEAM = 3RA6WSYD2R;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EcgWidget/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.5;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -688,7 +699,9 @@
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorder.EcgWidget;
 				PRODUCT_NAME = EcgWidget;
 				SDKROOT = iphoneos;
-				SWIFT_VERSION = 5.0;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) ECG_WIDGET_EXTENSION";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
 				VALIDATE_PRODUCT = YES;
 			};
 			name = Release;
@@ -700,7 +713,7 @@
 				DEVELOPMENT_TEAM = 3RA6WSYD2R;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EcgWidget/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.5;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -709,7 +722,9 @@
 				PRODUCT_BUNDLE_IDENTIFIER = mm4fStudio.PolarEcgRecorder.EcgWidget;
 				PRODUCT_NAME = EcgWidget;
 				SDKROOT = iphoneos;
-				SWIFT_VERSION = 5.0;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) ECG_WIDGET_EXTENSION";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
 		};
@@ -769,15 +784,7 @@
 			repositoryURL = "https://github.com/polarofficial/polar-ble-sdk";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 8.1.0;
-			};
-		};
-		04DF0A9B2FEFC051005104BD /* XCRemoteSwiftPackageReference "RxSwift" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/ReactiveX/RxSwift.git";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 6.10.2;
+				minimumVersion = 9.1.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -787,11 +794,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 04DF0A982FEFBDEA005104BD /* XCRemoteSwiftPackageReference "polar-ble-sdk" */;
 			productName = PolarBleSdk;
-		};
-		04DF0A9C2FEFC051005104BD /* RxSwift */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 04DF0A9B2FEFC051005104BD /* XCRemoteSwiftPackageReference "RxSwift" */;
-			productName = RxSwift;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

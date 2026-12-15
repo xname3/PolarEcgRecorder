@@ -1,109 +1,207 @@
 import SwiftUI
 
-struct LiveECGGraphView: View {
-    @ObservedObject var polarManager = PolarManager.shared
-    @AppStorage("livePreviewEnabled") private var livePreviewEnabled: Bool = true
+/// The dashboard and its expanded layout share this trace. Switching layouts
+/// or presentation modes must never discard already visible samples.
+@Observable
+final class LiveECGTrace {
+    var snapshot: ECGSnapshot?
+    var locked: Double?
+    var compare = false
+    var cursor: Double?
+    var window = ECGLiveWindow()
+    private(set) var marks: [UInt64] = []
 
-    let maxChartPoints = 650
-    @State private var ecgBuffer: [Int32?] = Array(repeating: nil, count: 650)
-    @State private var writeIndex = 0
-    @State private var incomingPoints: [Int32] = []
-    @State private var displayTimer: Timer? = nil
+    func remember(_ timestamp: UInt64) {
+        guard timestamp != marks.last else { return }
+        marks.removeAll { Double($0) < Double(timestamp) - ECGLiveWindow.reviewDuration - 1000 }
+        marks.append(timestamp)
+    }
+
+    func resume() {
+        snapshot = nil
+        cursor = nil
+    }
+
+    func reset() {
+        resume()
+        locked = nil
+        window = ECGLiveWindow()
+        marks.removeAll()
+    }
+}
+
+struct LiveECGGraphView: View {
+    @Environment(\.appLocalization) private var language
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var manager = PolarManager.shared
+    @AppStorage("livePreviewEnabled") private var livePreviewEnabled = true
+    private var options = ECGPlotOptions()
+
+    let trace: LiveECGTrace
+    var wide = false
+    var height: CGFloat? = nil
+    var landscape = false
+    @State private var dragStart: Double?
+    @State private var dragAmplitude: Double?
+
+    private var showsPreview: Bool {
+        livePreviewEnabled || manager.isStreaming || manager.isEventRecording
+    }
+
+    private var keepsTrace: Bool {
+        scenePhase == .active && showsPreview && (manager.isECGReady || manager.isRecovering)
+    }
 
     var body: some View {
         Group {
-            if livePreviewEnabled || polarManager.isStreaming || polarManager.isEventRecording {
-                Canvas { context, size in
-                    var path = Path()
-                    var first = true
-                    for i in 0..<maxChartPoints {
-                        guard let v = ecgBuffer[i] else { first = true; continue }
-                        let x  = CGFloat(i) / CGFloat(maxChartPoints) * size.width
-                        let minV = -800.0
-                        let maxV = 1400.0
-                        let cv = max(minV, min(maxV, Double(v)))
-                        let y  = size.height - CGFloat((cv - minV) / (maxV - minV)) * size.height
-                        if first { path.move(to: .init(x: x, y: y)); first = false }
-                        else      { path.addLine(to: .init(x: x, y: y)) }
-                    }
-                    context.stroke(path, with: .color(.red),
-                                   style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                }
-                .frame(height: 200)
-                .background(
-                    ZStack {
-                        Color(.systemGray6)
-                        GeometryReader { geo in
-                            Path { p in
-                                stride(from: 0, to: geo.size.width,  by: 20).forEach { x in
-                                    p.move(to: .init(x: x, y: 0)); p.addLine(to: .init(x: x, y: geo.size.height))
-                                }
-                                stride(from: 0, to: geo.size.height, by: 30).forEach { y in
-                                    p.move(to: .init(x: 0, y: y)); p.addLine(to: .init(x: geo.size.width, y: y))
-                                }
-                            }
-                            .stroke(Color.red.opacity(0.07), lineWidth: 0.5)
-                        }
-                    }
-                )
-                .cornerRadius(15)
+            if !manager.isECGReady && !(manager.isRecovering && !trace.window.samples.isEmpty) {
+                placeholder(language.text("Waiting for ECG"), detail: language.text("The curve appears when ECG samples arrive from the strap."))
+            } else if showsPreview {
+                plot
             } else {
-                // Placeholder when Live Preview is off and not recording
-                VStack {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 40))
-                        .foregroundColor(.gray)
-                    Text("Live Preview is OFF")
-                        .font(.headline)
-                        .foregroundColor(.gray)
-                        .padding(.top, 8)
-                    Text("ECG streams invisibly to save battery.")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 200)
-                .background(RoundedRectangle(cornerRadius: 15).fill(Color(.systemGray6)))
+                placeholder(language.text("Preview hidden"), detail: language.text("ECG is still received for the 30-second event buffer. The curve appears while recording."))
             }
         }
-        .onAppear {
-            incomingPoints.removeAll() // Clear buffer to prevent catch-up effect
-            startDisplayTimer()
+        .onChange(of: keepsTrace, initial: true) { _, active in
+            if !active { trace.reset() }
         }
-        .onDisappear {
-            stopDisplayTimer()
+        .onChange(of: manager.lastMark) { _, mark in
+            if keepsTrace, let mark { trace.remember(mark) }
         }
-        .onReceive(polarManager.ecgDataPublisher) { pts in
-            if displayTimer != nil { incomingPoints.append(contentsOf: pts) }
+        .task(id: manager.isRecovering) {
+            guard manager.isRecovering else { return }
+            // Let the last samples scroll out at real speed. Stop rendering
+            // once even the longest window is blank during an extended outage.
+            do { try await Task.sleep(for: .seconds(ECGViewingWindow.long.rawValue + 1)) }
+            catch { return }
+            if manager.isRecovering { trace.reset() }
+        }
+        .onChange(of: options.mode) { _, _ in resetScale() }
+        .onChange(of: options.range) { _, _ in trace.locked = nil; resetScale() }
+        .onChange(of: options.window) { _, _ in resetScale() }
+        .onChange(of: trace.snapshot == nil) { _, live in
+            if live {
+                dragStart = nil
+                dragAmplitude = nil
+                resetScale()
+            }
+        }
+        .onReceive(manager.ecgDataPublisher) { points in
+            guard manager.isECGReady, keepsTrace else { return }
+            trace.window.append(points, at: ProcessInfo.processInfo.systemUptime,
+                                showRaw: options.mode == .raw, visible: options.window)
         }
     }
 
-    // MARK: - Display timer (30 Hz sweep)
-    private func startDisplayTimer() {
-        displayTimer?.invalidate()
-        displayTimer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { _ in
-            guard !incomingPoints.isEmpty else { return }
-            
-            // Self-regulating buffer: naturally stabilizes around ~40 points to prevent stuttering
-            // between BLE packets, while adapting to higher latency if needed.
-            let targetConsume = max(4, Int(ceil(Double(incomingPoints.count) / 10.0)))
-            let toConsume = min(incomingPoints.count, targetConsume)
-            
-            // PERF-1: Single O(N) removal instead of N × O(N) removeFirst() calls
-            let batch = Array(incomingPoints.prefix(toConsume))
-            incomingPoints.removeFirst(toConsume)
-            
-            for v in batch {
-                ecgBuffer[writeIndex] = v
-                writeIndex = (writeIndex + 1) % maxChartPoints
-            }
-            
-            // PERF-2: Clear gap ahead once per batch instead of per sample
-            let gapSize = 44
-            for gap in 0..<gapSize {
-                ecgBuffer[(writeIndex + gap) % maxChartPoints] = nil
-            }
+    private var plot: some View {
+        let snapshot = trace.snapshot
+        let span = snapshot?.window ?? options.window
+        // Keep the longer review buffer out of the live FIR and drawing paths.
+        let samples = snapshot?.samples ?? Array(trace.window.samples.suffix(2304))
+        let raw = options.mode == .raw
+        let visible = options.mode.preview(samples, gentle: options.gentle)
+        let marks = snapshot?.marks ?? trace.marks
+        let noisy = options.interference && ECGInterference.sustained(samples, before: snapshot?.rightEdge ?? (Double(samples.last?.timestamp ?? 0) + 1))
+        return TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !keepsTrace || snapshot != nil)) { _ in
+            let end = trace.window.end(at: ProcessInfo.processInfo.systemUptime) ?? 0
+            let start = snapshot?.start ?? (end - span.milliseconds)
+            let auto = ECGPlotRange.fitting(samples, showRaw: raw, since: start, until: start + span.milliseconds)
+            let reference = trace.compare && !raw
+                ? ECGPlotRange.fitting(samples, showRaw: true, since: start, until: start + span.milliseconds) : 0
+            let fit = max(auto, reference, ECGPlotRange.fitting(visible, showRaw: raw, since: start, until: start + span.milliseconds))
+            let amplitude = options.range.amplitude ?? trace.locked ?? dragAmplitude ?? max(fit, snapshot == nil ? trace.window.automaticAmplitude : 0)
+            graph(visible, events: marks, start: start, end: end, span: span, amplitude: amplitude, noisy: noisy)
         }
     }
-    private func stopDisplayTimer() { displayTimer?.invalidate(); displayTimer = nil }
+
+    private func graph(_ visible: [ECGPlotSample], events marks: [UInt64], start: Double, end: Double,
+                       span: ECGViewingWindow, amplitude: Double, noisy: Bool) -> some View {
+        let snapshot = trace.snapshot
+        let pause: () -> Void = {
+            if snapshot == nil {
+                freeze(end: end, center: start + span.milliseconds / 2, window: span)
+            } else {
+                trace.resume()
+            }
+        }
+        let setWindow: (ECGViewingWindow) -> Void = { value in
+            if trace.snapshot != nil { trace.snapshot?.zoom(to: value, around: trace.cursor) }
+            else { options.window = value }
+        }
+        let resumeAction: () -> Void = { trace.resume() }
+        @Bindable var settings = trace
+        return VStack(alignment: .leading, spacing: 4) {
+            if !landscape {
+                ECGPlotControls(window: Binding(get: { span }, set: { setWindow($0) }),
+                                range: options.$range, locked: $settings.locked, compare: $settings.compare,
+                                amplitude: amplitude, wide: wide, paused: snapshot != nil, onPause: pause)
+            }
+            if snapshot == nil && !landscape {
+                QualityBadge(quality: manager.sensorContact == false ? .low : (manager.hasFreshECG ? manager.signalQuality : .unknown))
+            }
+            ECGInspectionView(cursor: $settings.cursor, samples: visible, start: start, window: span,
+                              amplitude: amplitude, raw: options.mode == .raw, compare: trace.compare,
+                              events: marks, live: true, frozen: snapshot != nil, noisy: noisy,
+                              landscapeMode: landscape ? options.mode : nil,
+                              onResume: landscape ? resumeAction : nil,
+                              onZoom: landscape ? setWindow : nil, onHold: pause) { time in
+                if let snapshot {
+                    if snapshot.window.rawValue > 2 {
+                        trace.snapshot?.zoom(to: .pair, around: time)
+                    }
+                } else {
+                    freeze(end: end, center: time, window: span.rawValue > 2 ? .pair : span)
+                }
+            } fit: {
+                trace.locked = nil
+                options.range = .automatic
+                resetScale()
+            } pan: { fraction, finished in
+                pan(fraction, finished: finished, end: end, span: span, amplitude: amplitude)
+            }
+            .frame(height: height)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(language.text("Live ECG"))
+            .accessibilityValue(language.text("\(span.rawValue) s") + " · " + options.mode.title(in: language))
+            .accessibilityIdentifier("ecg.liveGraph")
+        }
+    }
+
+    private func freeze(end: Double, center: Double, window: ECGViewingWindow) {
+        trace.snapshot = ECGSnapshot(samples: trace.window.samples, marks: trace.marks,
+                                     end: end, center: center, window: window)
+    }
+
+    private func pan(_ fraction: CGFloat, finished: Bool, end: Double, span: ECGViewingWindow, amplitude: Double) {
+        if dragStart == nil {
+            if trace.snapshot == nil {
+                guard fraction > 0, let first = trace.window.samples.first,
+                      Double(first.timestamp) < end else { return }
+                freeze(end: end, center: end - span.milliseconds / 2, window: span)
+            }
+            dragStart = trace.snapshot?.start
+            dragAmplitude = amplitude
+        }
+        guard let origin = dragStart else { return }
+        let atLiveEdge = trace.snapshot?.pan(from: origin, fraction: fraction) == true
+        if finished {
+            dragStart = nil
+            dragAmplitude = nil
+            if atLiveEdge { trace.resume() }
+        }
+    }
+
+    private func resetScale() {
+        trace.window.updateScale(at: ProcessInfo.processInfo.systemUptime, showRaw: options.mode == .raw,
+                                 visible: options.window, reset: true)
+    }
+
+    private func placeholder(_ title: String, detail: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "waveform.path.ecg").font(.largeTitle).foregroundStyle(.teal.opacity(0.6))
+            Text(title).font(.headline)
+            Text(detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.vertical, 30)
+    }
 }

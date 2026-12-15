@@ -1,319 +1,338 @@
 import SwiftUI
 
 struct DashboardView: View {
-    @ObservedObject private var polarManager = PolarManager.shared
-    @StateObject private var eventState   = EventState()
-    @AppStorage("showPopupHelp") private var showPopupHelp: Bool = true
-    @State private var activeHelpItem: HelpItem? = nil
+    @Environment(\.appLocalization) private var language
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var manager = PolarManager.shared
+    @AppStorage("livePreviewEnabled") private var livePreviewEnabled = true
+    @State private var showMeasurementHelp = false
+    @State private var expanded: Bool
+    @State private var trace = LiveECGTrace()
+    @State private var recordingMinutes: Int?
 
-    enum HelpItem: Identifiable {
-        case rmssd, rr, hrvStatus, hrZone
-        var id: Self { self }
-        
-        var title: String {
-            switch self {
-            case .rmssd: return "RMSSD (HRV)"
-            case .rr: return "RR Interval"
-            case .hrvStatus: return "HRV Status"
-            case .hrZone: return "HR Zone"
-            }
-        }
-        
-        var description: String {
-            switch self {
-            case .rmssd:
-                return "Root Mean Square of Successive Differences. The primary time-domain index of heart rate variability (HRV) reflecting parasympathetic (vagus nerve) activity. Higher values typically indicate better recovery and lower stress."
-            case .rr:
-                return "The time duration between two consecutive heartbeats (R-peaks on the ECG) in milliseconds. This value naturally fluctuates beat-by-beat."
-            case .hrvStatus:
-                return "A qualitative interpretation of your current RMSSD value. Indicates whether your HRV is Low (stress/fatigue), Normal (balanced), or High (excellent recovery)."
-            case .hrZone:
-                return "Your current Heart Rate Zone based on your maximum heart rate setting. (Z1: 50-60%, Z2: 60-70%, Z3: 70-80%, Z4: 80-90%, Z5: 90-100%)"
-            }
-        }
+    init(expanded: Bool = false) {
+        self.expanded = expanded
     }
 
-    @AppStorage("livePreviewEnabled") private var livePreviewEnabled: Bool = true
-
-    @State private var sessionStartTime: Date? = nil
+    private var monitoring: Bool { manager.isConnected || manager.isStreaming || manager.isRecovering }
+    private var status: String {
+        if manager.isDisconnecting { return language.text("Disconnecting from H10") }
+        if manager.bluetoothAvailable == false && !manager.connectionStatus.isEmpty {
+            return manager.connectionStatus.text(using: language)
+        }
+        if manager.isRecovering { return language.text("Reconnecting · ECG gap") }
+        if manager.isConnecting || (manager.isConnected && !manager.hasFreshECG) {
+            if !manager.connectionStatus.isEmpty && !manager.isECGReady {
+                return manager.connectionStatus.text(using: language)
+            }
+            return manager.isConnected ? language.text("Waiting for ECG") : language.text("Connecting to H10")
+        }
+        if !manager.isConnected { return language.text("Connect your chest strap") }
+        if manager.isStreaming { return language.text("Recording ECG") }
+        if manager.isEventRecording { return language.text("Capturing an event") }
+        return language.text("Ready for events")
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-
-                // ── Device header ────────────────────────────────────────────
-                HStack {
-                    Image(systemName: "heart.fill")
-                        .foregroundColor(.red)
-                        .font(.largeTitle)
-                    VStack(alignment: .leading) {
-                        Text(polarManager.isConnected
-                             ? "H10: \(polarManager.deviceId)" : "Not Connected")
-                            .font(.headline)
-                        if polarManager.isConnected {
-                            Text("Battery: \(polarManager.batteryLevel == 0 ? "Loading…" : "\(polarManager.batteryLevel)%")")
-                                .font(.subheadline).foregroundColor(.gray)
-                        }
-                    }
-                    Spacer()
-                    Text("\(polarManager.currentHR) BPM")
-                        .font(.system(size: 36, weight: .bold))
-                        .foregroundColor(polarManager.isConnected ? .primary : .gray)
-                }
-                .padding()
-                .background(RoundedRectangle(cornerRadius: 15).fill(Color(.systemGray6)))
-                .padding(.horizontal)
-
-                if polarManager.isConnected {
-                    HStack(spacing: 0) {
-                        HRVStatCell(
-                            icon: "flame.fill",
-                            iconColor: currentHRZoneColor,
-                            title: "HR Zone",
-                            value: currentHRZoneLabel,
-                            unit: ""
-                        )
-                        .contentShape(Rectangle())
-                        .onLongPressGesture {
-                            if showPopupHelp { activeHelpItem = .hrZone }
-                        }
-                        Divider().frame(height: 44)
-                        
-                        HRVStatCell(
-                            icon: "waveform.path.ecg",
-                            iconColor: rmssdColor,
-                            title: "RMSSD",
-                            value: polarManager.currentRMSSD > 0
-                                   ? "\(Int(polarManager.currentRMSSD))" : "—",
-                            unit: "ms"
-                        )
-                        .contentShape(Rectangle())
-                        .onLongPressGesture {
-                            if showPopupHelp { activeHelpItem = .rmssd }
-                        }
-                        Divider().frame(height: 44)
-                        HRVStatCell(
-                            icon: "timer",
-                            iconColor: .blue,
-                            title: "RR Interval",
-                            value: polarManager.lastRRInterval > 0
-                                   ? "\(polarManager.lastRRInterval)" : "—",
-                            unit: "ms"
-                        )
-                        .contentShape(Rectangle())
-                        .onLongPressGesture {
-                            if showPopupHelp { activeHelpItem = .rr }
-                        }
-                        Divider().frame(height: 44)
-                        HRVStatCell(
-                            icon: "chart.bar.fill",
-                            iconColor: rmssdColor,
-                            title: "HRV Status",
-                            value: rmssdLabel,
-                            unit: ""
-                        )
-                        .contentShape(Rectangle())
-                        .onLongPressGesture {
-                            if showPopupHelp { activeHelpItem = .hrvStatus }
-                        }
-                    }
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 15).fill(Color(.systemGray6)))
-                    .padding(.horizontal)
-                }
-
-                // ── ECG Canvas ────────────────────────────────────────────────
-                LiveECGGraphView()
-                    .padding(.horizontal)
-
-                // ── Controls ──────────────────────────────────────────────────
-                HStack(spacing: 12) {
-                    if polarManager.isConnected {
-                        Button { polarManager.isStreaming ? stopSession() : startSession() } label: {
-                            Text(polarManager.isStreaming ? "STOP" : "START RECORDING")
-                                .font(.headline).foregroundColor(.white)
-                                .frame(maxWidth: .infinity).padding()
-                                .background(polarManager.isStreaming ? Color.red : Color.green)
-                                .cornerRadius(10)
-                        }
-                        .disabled(polarManager.isEventRecording)
-
-                        Button { polarManager.disconnect() } label: {
-                            Text("Disconnect").foregroundColor(.red).padding()
-                                .background(Color(.systemGray6)).cornerRadius(10)
-                        }
-                    } else {
-                        VStack(spacing: 8) {
-                            if polarManager.isConnecting {
-                                HStack {
-                                    ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                        .padding(.trailing, 8)
-                                    Text("CONNECTING...")
-                                        .font(.headline).foregroundColor(.white)
-                                }
-                                .frame(maxWidth: .infinity).padding()
-                                .background(Color.blue.opacity(0.7)).cornerRadius(10)
-                            } else {
-                                Button { polarManager.autoConnect() } label: {
-                                    Text("CONNECT POLAR H10")
-                                        .font(.headline).foregroundColor(.white)
-                                        .frame(maxWidth: .infinity).padding()
-                                        .background(Color.blue).cornerRadius(10)
-                                }
-                            }
-                            
-                            if polarManager.connectionFailed {
-                                Text("Connection failed after 1 minute. If the H10 is paired in iOS Settings > Bluetooth, please select 'Forget This Device' there and try again.")
-                                    .font(.caption)
-                                    .bold()
-                                    .foregroundColor(.white)
-                                    .multilineTextAlignment(.center)
-                                    .padding(10)
-                                    .background(Color.red.opacity(0.9))
-                                    .cornerRadius(8)
-                                    .padding(.horizontal)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal)
-
-                // Status
+            GeometryReader { geometry in
+                let landscape = geometry.size.width > geometry.size.height && monitoring
+                    && (livePreviewEnabled || manager.isStreaming || manager.isEventRecording)
                 Group {
-                    if polarManager.isStreaming {
-                        if let start = sessionStartTime {
-                            HStack(spacing: 4) {
-                                Text("Recording:")
-                                Text(start, style: .timer)
-                            }
-                            .font(.system(.body, design: .monospaced)).foregroundColor(.green)
-                        } else {
-                            Text("Recording...")
-                                .font(.system(.body, design: .monospaced)).foregroundColor(.green)
-                        }
-                    } else if polarManager.isEventRecording {
-                        Text("⚠️ SAVING EVENT (−30 s / +15 s)…")
-                            .font(.system(.body, design: .monospaced)).foregroundColor(.orange).bold()
+                    if landscape {
+                        LandscapeMonitor(trace: trace)
+                            .preference(key: LandscapeLiveKey.self, value: manager.hasFreshECG && !showMeasurementHelp && !manager.isSelectingSensor)
+                    } else if expanded && monitoring {
+                        focusedGraph(wide: geometry.size.width > 580)
                     } else {
-                        Text("Live Preview (5 s)").font(.subheadline).foregroundColor(.gray)
+                        dashboard(size: geometry.size)
                     }
                 }
-
-                Spacer()
-
-                // ── MARK EPISODE ───────────────────────────────────────────────
-                Button {
-                    eventState.triggerEvent()
-                    StorageManager.shared.markEvent()
-                    UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-                    if !polarManager.isStreaming { polarManager.startEventRecordingWindow() }
-                } label: {
-                    VStack {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 40))
-                        Text("MARK EPISODE").font(.title2.bold())
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity).padding(.vertical, 36)
-                    .background(Color.orange).cornerRadius(20)
-                }
-                .padding(.horizontal)
-                .disabled(!polarManager.isConnected)
-                .opacity(polarManager.isConnected ? 1 : 0.5)
+                .toolbar(landscape || (expanded && monitoring) ? .hidden : .visible, for: .navigationBar)
+                .persistentSystemOverlays(landscape ? .hidden : .automatic)
             }
-            .navigationTitle("Polar ECG")
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(language.text("ECG Recorder"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(colorScheme, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack {
-                        NavigationLink(destination: SettingsView()) {
-                            Image(systemName: "gear").font(.title3).foregroundColor(.blue)
-                        }
-                        NavigationLink(destination: HistoryView()) {
-                            Image(systemName: "folder.fill").font(.title3).foregroundColor(.blue)
-                        }
-                    }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    NavigationLink(destination: HistoryView()) { Image(systemName: "clock.arrow.circlepath") }
+                        .accessibilityLabel(language.text("Recording history"))
+                    NavigationLink(destination: SettingsView()) { Image(systemName: "slider.horizontal.3") }
+                        .accessibilityLabel(language.text("Settings"))
                 }
             }
-            .onAppear {
-                StorageManager.shared.eventState = eventState
+            .sheet(isPresented: $showMeasurementHelp) { MeasurementHelpView() }
+            .sheet(isPresented: Binding(get: { manager.isSelectingSensor }, set: { if !$0 { manager.cancelSensorSelection() } })) {
+                SensorPickerView(manager: manager)
             }
-            .alert(item: $activeHelpItem) { item in
-                Alert(
-                    title: Text(item.title),
-                    message: Text(item.description),
-                    dismissButton: .default(Text("OK"))
-                )
+            .onChange(of: monitoring) { _, active in
+                if !active {
+                    expanded = false
+                    trace.reset()
+                }
             }
+            .tint(.recorderTint)
         }
     }
 
-    // MARK: - HRV helpers
-    private var rmssdColor: Color {
-        let v = polarManager.currentRMSSD
-        guard v > 0 else { return .gray }
-        if v < 20 { return .red }
-        if v < 50 { return .orange }
-        return .green
+    private func dashboard(size: CGSize) -> some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                if let error = manager.recordingError {
+                    Label(error.text(using: language), systemImage: "exclamationmark.circle")
+                        .font(.subheadline).foregroundStyle(.red).recorderCard()
+                        .accessibilityIdentifier("recorder.error")
+                }
+                if monitoring {
+                    sensorHeader
+                    if manager.isRecovering { recoveryDetails }
+                    if manager.sensorContact == false {
+                        Label(language.text("The sensor reports no skin contact. Adjust the strap."), systemImage: "exclamationmark.triangle")
+                            .font(.subheadline).foregroundStyle(.orange)
+                    }
+                    VStack(spacing: 8) {
+                        HStack {
+                            Label(language.text("Live ECG"), systemImage: "waveform.path.ecg").font(.headline)
+                            Spacer()
+                            Button { expanded = true } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel(language.text("Full screen"))
+                            .accessibilityIdentifier("ecg.expand")
+                        }
+                        LiveECGGraphView(trace: trace, wide: size.width > 640,
+                                         height: min(440, max(215, size.height * 0.39)))
+                    }
+                    .padding(.horizontal, 12).padding(.bottom, 12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                    RecordingControls(minutes: $recordingMinutes)
+                    measurements
+                    Button(manager.isEventRecording || manager.isStreaming
+                           ? language.text("Disconnect and finish recording") : language.text("Disconnect sensor"),
+                           role: .destructive) { manager.disconnect() }
+                        .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
+                        .accessibilityIdentifier("recorder.disconnect")
+                } else {
+                    connectionCard
+                    introduction
+                }
+                Button { showMeasurementHelp = true } label: {
+                    Label(language.text("How to read these measurements"), systemImage: "info.circle")
+                        .font(.subheadline).frame(minHeight: 44)
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(maxWidth: 850).frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { EventControl() }
     }
-    private var rmssdLabel: String {
-        let v = polarManager.currentRMSSD
-        guard v > 0 else { return "—" }
-        if v < 20 { return "Low" }
-        if v < 50 { return "Normal" }
-        return "High"
+
+    /// Keep the mark action in the graph's hierarchy so rotating the device or
+    /// presenting a note never creates a second recording controller.
+    private func focusedGraph(wide: Bool) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 12) {
+                Button { expanded = false } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(language.text("Close full screen"))
+                .accessibilityIdentifier("ecg.collapse")
+                Text(status).font(.subheadline.weight(.medium))
+                    .foregroundStyle(manager.hasFreshECG ? Color.recorderTint : .orange)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                pulse
+                if wide { EventControl(compact: true).frame(maxWidth: 215) }
+            }
+            if let error = manager.recordingError {
+                Text(error.text(using: language)).font(.caption).foregroundStyle(.red).lineLimit(2)
+            }
+            LiveECGGraphView(trace: trace, wide: wide)
+            if !wide { EventControl() }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .background(Color(.secondarySystemGroupedBackground))
     }
-    
-    private var currentHRZonePercent: Double {
-        let maxHRSetting = UserDefaults.standard.integer(forKey: "userMaxHR")
-        let userMaxHR = maxHRSetting > 50 ? Double(maxHRSetting) : 190.0
-        return Double(polarManager.currentHR) / userMaxHR
+
+    private var pulse: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Image(systemName: "heart.fill").font(.caption).foregroundStyle(.red)
+            Text(manager.currentHR > 0 ? "\(manager.currentHR)" : "—")
+                .font(.system(.title, design: .rounded, weight: .semibold)).monospacedDigit()
+                .accessibilityIdentifier("measurement.heartRate")
+            Text(language.text("bpm")).font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
-    
-    private var currentHRZoneColor: Color {
-        guard polarManager.currentHR > 0 else { return .gray }
-        let p = currentHRZonePercent
-        if p >= 0.90 { return .red }
-        if p >= 0.80 { return .orange }
-        if p >= 0.70 { return .green }
-        if p >= 0.60 { return .blue }
-        return .gray
+
+    private var sensorHeader: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 14))
+        return layout {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(status, systemImage: manager.hasFreshECG ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(manager.hasFreshECG ? Color.recorderTint : .orange)
+                    .accessibilityIdentifier("recorder.status")
+                Text(language.text("\(manager.deviceId) · \(manager.batteryLevel.map { language.text("Battery \($0)%") } ?? language.text("Battery —"))"))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 12) {
+                pulse
+                VStack(alignment: .leading, spacing: 4) {
+                    rateExtreme(manager.liveMaximumHR, symbol: "arrow.up", label: language.text("Highest heart rate"))
+                    rateExtreme(manager.liveMinimumHR, symbol: "arrow.down", label: language.text("Lowest heart rate"))
+                }
+            }
+        }
+        .padding(.horizontal, 4)
     }
-    
-    private var currentHRZoneLabel: String {
-        guard polarManager.currentHR > 0 else { return "—" }
-        let p = currentHRZonePercent
-        if p >= 0.90 { return "Z5" }
-        if p >= 0.80 { return "Z4" }
-        if p >= 0.70 { return "Z3" }
-        if p >= 0.60 { return "Z2" }
-        if p >= 0.50 { return "Z1" }
-        return "Rest"
-    }    // MARK: - Session
-    private func startSession() {
-        polarManager.startStreaming()
-        StorageManager.shared.startNewSession()   // single authoritative call
-        sessionStartTime = Date()
+
+    private func rateExtreme(_ rate: UInt8?, symbol: String, label: String) -> some View {
+        let value = rate.map(String.init) ?? "—"
+        return Label(value, systemImage: symbol)
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .accessibilityLabel(label).accessibilityValue(value)
     }
-    private func stopSession() {
-        polarManager.stopStreaming()
-        StorageManager.shared.stopSession()
-        sessionStartTime = nil
+
+    private var recoveryDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if manager.isStreaming {
+                Text(language.text("The recording stays open while reconnecting. No ECG is saved during the connection gap."))
+            }
+            if let last = manager.lastECGReceivedAt {
+                LabeledContent(language.text("Last ECG"), value: last.formatted(date: .omitted, time: .standard))
+            }
+            if let deadline = manager.recoveryEndsAt {
+                LabeledContent(language.text("Retrying until"), value: deadline.formatted(date: .omitted, time: .standard))
+            }
+            Button(language.text("Cancel reconnection")) { manager.disconnect() }
+                .frame(minHeight: 44).accessibilityIdentifier("recorder.cancelConnection")
+        }.font(.subheadline).recorderCard()
+    }
+
+    private var measurements: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LabeledContent(language.text("Latest RR interval"),
+                           value: manager.lastRRInterval > 0 ? language.text("\(manager.lastRRInterval) ms") : "—")
+            LabeledContent(language.text("RR variability · RMSSD"),
+                           value: manager.rmssdAvailable ? String(format: language.text("%.1f ms"), locale: language.locale, manager.currentRMSSD) : "N/A")
+            if let contact = manager.sensorContact {
+                LabeledContent(language.text("Skin contact"), value: contact ? language.text("Detected") : language.text("Lost"))
+            }
+            if let reason = manager.variability.reason(language) {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+        }.monospacedDigit().recorderCard()
+    }
+
+    private var connectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: "sensor")
+                        .font(.title2).foregroundStyle(.teal)
+                        .padding(12).background(.teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(language.text("POLAR H10")).font(.caption.weight(.semibold)).tracking(1.5).foregroundStyle(.secondary)
+                    Text(status).font(.headline).accessibilityIdentifier("recorder.status")
+                }
+            }
+            Text(language.text("Wear the strap with moistened electrodes and keep your iPhone nearby."))
+                .font(.subheadline).foregroundStyle(.secondary)
+            if manager.isConnecting {
+                HStack {
+                    ProgressView()
+                    Text(language.text("Connecting…")).font(.subheadline)
+                    Spacer()
+                    Button(language.text("Cancel")) { manager.disconnect() }
+                        .accessibilityIdentifier("recorder.cancelConnection")
+                }
+            } else {
+                Button { manager.autoConnect() } label: {
+                    Label(language.text("Connect Polar H10"), systemImage: "antenna.radiowaves.left.and.right")
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                }
+                .buttonStyle(.borderedProminent).tint(.recorderAccent).accessibilityIdentifier("recorder.connect")
+                .disabled(manager.bluetoothAvailable == false || manager.isDisconnecting)
+                Button(language.text("Choose a different H10")) { manager.searchForSensors() }
+                    .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
+                    .disabled(manager.bluetoothAvailable == false || manager.isDisconnecting)
+            }
+            Text(language.text("Start here. Match the printed sensor ID before accepting a pairing request."))
+                .font(.caption).foregroundStyle(.secondary)
+        }.recorderCard()
+    }
+
+    private var introduction: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(language.text("Capture the moment"), systemImage: "flag.fill")
+                .font(.title3.weight(.semibold)).foregroundStyle(Color.recorderTint)
+            Text(language.text("Keep the strap connected. When you notice a symptom, tap Mark event to save the surrounding ECG."))
+            HStack(spacing: 0) {
+                capturePeriod(language.text("30 sec"), caption: language.text("before the press"))
+                Image(systemName: "flag.circle.fill").font(.title).foregroundStyle(Color.recorderTint)
+                capturePeriod(language.text("15 sec"), caption: language.text("after the press"))
+            }
+            Text(language.text("The earlier portion is available only after the sensor has been streaming for that long."))
+                .font(.caption).foregroundStyle(.secondary)
+        }.recorderCard()
+    }
+
+    private func capturePeriod(_ value: String, caption: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value).font(.title2.weight(.semibold)).monospacedDigit()
+            Text(caption).font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity)
     }
 }
 
-// MARK: - HRV stat cell
-struct HRVStatCell: View {
-    let icon: String; let iconColor: Color
-    let title: String; let value: String; let unit: String
+extension Color {
+    static let recorderAccent = Color(red: 0.04, green: 0.40, blue: 0.37)
+    static let recorderTint = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.35, green: 0.85, blue: 0.78, alpha: 1)
+            : UIColor(red: 0.04, green: 0.40, blue: 0.37, alpha: 1)
+    })
+}
 
+extension View {
+    func recorderCard() -> some View {
+        self.padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+    }
+}
+
+struct MeasurementHelpView: View {
+    @Environment(\.appLocalization) private var language
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(spacing: 4) {
-            Image(systemName: icon).font(.caption).foregroundColor(iconColor)
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value).font(.title3.bold())
-                if !unit.isEmpty { Text(unit).font(.caption2).foregroundColor(.secondary) }
+        NavigationStack {
+            List {
+                Section(language.text("ECG and event marks")) {
+                    Text(language.text("The curve is one ECG channel from your strap. Mark event saves a clip and records when you pressed the button. A mark is your observation, not an automatic finding."))
+                    Text(language.text("Gaps show missing or flagged measurements. A short display delay keeps the live trace steady. The bold horizontal line is zero mV. Select a fixed scale to compare amplitudes."))
+                    Text(language.text("Tap a trace for detail. Hold to read a sample. Filters affect the preview only. Smoothing may change peaks. The noise hint cannot assess every disturbance."))
+                    Text(language.text("Rotate to landscape for full screen. Drag the trace to review recent ECG, pinch to zoom and double-tap to return to live. Mark event always records the time of the press."))
+                }
+                Section(language.text("Heart rate")) {
+                    Text(language.text("Heart rate and RR intervals come from the strap. The arrows show the highest and lowest live readings. A dash means no current value is available."))
+                }
+                Section(language.text("RR variability · RMSSD")) {
+                    Text(language.text("RMSSD describes the differences between successive RR intervals. The estimate uses the latest 30 seconds. N/A appears for intervals outside 300–2000 ms or changes over 20% from the previous interval."))
+                    Text(language.text("Movement and irregular or missed beats can strongly affect RMSSD. This live value is not a recovery or health score."))
+                }
             }
-            Text(title).font(.caption2).foregroundColor(.secondary)
-        }
-        .frame(maxWidth: .infinity)
+            .navigationTitle(language.text("Reading the data")).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(language.text("Done")) { dismiss() } } }
+        }.tint(.recorderTint)
     }
 }

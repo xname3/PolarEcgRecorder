@@ -16,16 +16,13 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         UNUserNotificationCenter.current().delegate = self
         setupNotificationCategories()
         
-        // Request authorization on launch
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        
         return true
     }
 
-    private func setupNotificationCategories() {
+    func setupNotificationCategories() {
         let markEventAction = UNNotificationAction(
             identifier: "MARK_EVENT",
-            title: "Mark Event ⚠️",
+            title: AppLocalization.current.text("Mark Event ⚠️"),
             options: []
         )
         let category = UNNotificationCategory(
@@ -53,18 +50,12 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         if response.actionIdentifier == "MARK_EVENT" {
             // Trigger the event in PolarManager
             DispatchQueue.main.async {
-                if PolarManager.shared.isConnected {
-                    UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-                    if let s = StorageManager.shared.eventState {
-                        s.triggerEvent()
-                    }
-                    if !PolarManager.shared.isStreaming {
-                        PolarManager.shared.startEventRecordingWindow()
-                    }
-                }
+                PolarManager.shared.markEvent()
+                completionHandler()
             }
+        } else {
+            completionHandler()
         }
-        completionHandler()
     }
 }
 
@@ -72,23 +63,57 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
 struct PolarEcgRecorderApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @AppStorage("preventSleep") private var preventSleep: Bool = false
+    @AppStorage("preventLandscapeSleep") private var preventLandscapeSleep = false
+    @State private var landscapeLive = false
+    @AppStorage("appLanguage") private var language = "system"
+    @AppStorage("appTheme") private var theme = "system"
     @Environment(\.scenePhase) var scenePhase
+    @ObservedObject private var prompts = EventPrompts.shared
+    @ObservedObject private var storage = StorageMonitoring.shared
+
+    private var keepAwake: Bool {
+        scenePhase == .active && (preventSleep || (preventLandscapeSleep && landscapeLive && prompts.displayed == nil))
+    }
 
     var body: some Scene {
         WindowGroup {
             DashboardView()
-                .onAppear {
-                    UIApplication.shared.isIdleTimerDisabled = preventSleep
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if storage.lowSpace || storage.issue != nil {
+                        Label(storage.issue ?? AppLocalization.current.text("Low storage. Save your data and free space on the phone."),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.medium))
+                            .padding(8).frame(maxWidth: .infinity)
+                            .background(.orange.opacity(0.18))
+                    }
                 }
-                .onChange(of: preventSleep) { _, newValue in
+                .sheet(item: $prompts.displayed, onDismiss: prompts.next) { mark in
+                    PrivateContent { SymptomNoteEditor(mark: mark, isPrompt: true) }
+                }
+                .environment(\.appLocalization, AppLocalization(language: language))
+                .environment(\.locale, AppLocalization(language: language).locale)
+                .preferredColorScheme((AppTheme(rawValue: theme) ?? .system).colorScheme)
+                .onChange(of: language) { _, _ in
+                    delegate.setupNotificationCategories()
+                    PolarManager.shared.refreshPresentationPreferences()
+                }
+                .onAppear {
+                    storage.check(prepare: true)
+                    prompts.setActive(scenePhase == .active)
+                }
+                .onPreferenceChange(LandscapeLiveKey.self) { landscapeLive = $0 }
+                .onChange(of: keepAwake, initial: true) { _, newValue in
                     UIApplication.shared.isIdleTimerDisabled = newValue
                 }
                 .onChange(of: scenePhase) { _, newPhase in
+                    prompts.setActive(newPhase == .active)
                     switch newPhase {
                     case .background:
                         PolarManager.shared.pauseUIUpdates()
                     case .active:
                         PolarManager.shared.resumeUIUpdates()
+                        PolarManager.shared.resumeRecordingPresentation()
+                        storage.check()
                     default:
                         break
                     }
@@ -96,4 +121,3 @@ struct PolarEcgRecorderApp: App {
         }
     }
 }
-

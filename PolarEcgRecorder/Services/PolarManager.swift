@@ -2,736 +2,954 @@ import Foundation
 import Combine
 import CoreBluetooth
 import PolarBleSdk
-import UserNotifications
-import ActivityKit
 import UIKit
-import CoreML
 import SwiftUI
 
 @MainActor
 public class PolarManager: ObservableObject {
     public static let shared = PolarManager()
 
-    private var api = PolarBleApiDefaultImpl.polarImplementation(
-        DispatchQueue(label: "com.ecgpolar.ble", qos: .userInitiated),  // BLE-3: upgraded from .background
-        features: [
-            PolarBleSdkFeature.feature_hr,
-            PolarBleSdkFeature.feature_battery_info,
-            PolarBleSdkFeature.feature_polar_offline_recording,
-            PolarBleSdkFeature.feature_polar_online_streaming
-        ]
-    )
+    private lazy var sdkObserver = H10SDKObserver { [weak self] in self?.receive($0) }
+    private lazy var api = H10SDKClient(observer: sdkObserver)
+    private var initialRetryUsed = false
+    private var scanPermit: H10CommandPermit?
+    private var connectionPermit: H10CommandPermit?
+    private static let closeFallback: TimeInterval = 3
 
     @Published public var deviceId: String = ""
     @Published public var isConnected: Bool = false
+    @Published public var bluetoothAvailable: Bool?
     @Published public var isStreaming: Bool = false
     @Published public var isEventRecording: Bool = false
     @Published public var currentHR: UInt8 = 0
-    @Published public var batteryLevel: UInt = 0
-    @Published public var currentRMSSD: Double = 0.0
+    @Published public var batteryLevel: UInt? = nil
+    @Published private(set) var variability: RRVariability.Assessment = .insufficient
+    @Published private(set) var signalQuality: SignalQuality = .unknown
+    private var qualityWindow = LiveSignalQuality()
+    public var currentRMSSD: Double { variability.value ?? 0 }
     @Published public var lastRRInterval: Int = 0
+    public var rmssdAvailable: Bool { variability.value != nil }
+    @Published public var rrWindowCount = 0
+    @Published public var sensorContact: Bool?
+    @Published private(set) var lastMark: UInt64?
+    private var lastHRReceivedAt: Date?
+    private var lastRRReceivedAt: Date?
     @Published public var isConnecting: Bool = false
+    @Published public var isDisconnecting = false
+    private var closeTask: Task<Void, Never>?
+    private var closingID: String?
     @Published public var connectionFailed: Bool = false
+    @Published public var recordingStartedAt: Date?
+    @Published private(set) var recordingEndsAt: Date?
+    @Published private(set) var liveMinimumHR: UInt8?
+    @Published private(set) var liveMaximumHR: UInt8?
+    @Published private var continuous = ContinuousRecorder(storage: .shared)
+    var isFinishingRecording: Bool { !isStreaming && continuous.window != nil }
+    private var recordingTimer: Task<Void, Never>?
+    @Published var recordingError: LocalizedMessage?
+    @Published public var isECGReady = false
+    @Published public var eventCaptureEndsAt: Date?
+    private let eventClips = EventClipRecorder()
+    private var connectionTimeoutTask: Task<Void, Never>?
+    private var scanTask: Task<Void, Never>?
+    private var scanTimeoutTask: Task<Void, Never>?
+    private var scanGeneration = UUID()
+    private var link = H10ConnectionLifecycle()
+    @Published public var isSelectingSensor = false
+    @Published public var isScanning = false
+    @Published var nearbySensors: [H10Sensor] = []
+    @Published var discoveryMessage: LocalizedMessage?
+    @Published var connectionStatus: LocalizedMessage = ""
 
-    private var cancellables = Set<AnyCancellable>()
-    public let signalProcessor = RealTimeSignalProcessor()
-
-
-    // Rolling 1-minute buffers (UI only — not stored to disk)
-    private var ecgRolling: [(date: Date, ts: UInt64, val: Int32)] = []
-    private var hrRolling:  [(date: Date, ts: UInt64, bpm: UInt8)] = []
-    private var rrRolling:  [Int] = []  // ALG-6: capped at 60 intervals (~1 min at 60 bpm)
+    private var history = PreEventBuffer()
+    private var rrRolling:  [Int] = []
 
     private var eventRecordTask: Task<Void, Never>? = nil
-    public let ecgDataPublisher = PassthroughSubject<[Int32], Never>()
+    let ecgDataPublisher = PassthroughSubject<[ECGPlotSample], Never>()
+    private var streamWatchdog: Task<Void, Never>?
+    private var metricWatchdog: Task<Void, Never>?
+    private var watchdog = H10SignalWatchdog()
+    private var lastSensorTick: UInt64?
+    private var lastMappedECGTime: UInt64?
+    private var rememberSelection = false
     private var hrTask:  Task<Void, Never>?
     private var ecgTask: Task<Void, Never>?
 
-    private var activeActivity: Activity<EcgActivityAttributes>? = nil
-    private var lastBufferTrim: Date = Date()
-    
-    // MARK: - Reconnection state (CRIT-4)
-    private var reconnectTask: Task<Void, Never>?
-    private var wasStreamingBeforeDisconnect: Bool = false
-    private var wasEventRecordingBeforeDisconnect: Bool = false
-    
+    private let liveActivity = ECGLiveActivity()
+
+    private let monitoringMarker = H10MonitoringMarker()
+    private let interruptionAlert = H10InterruptionAlert()
+    private var recovery: H10Recovery?
+    private var recoveryWake: Task<Void, Never>?
+    @Published private(set) var recoveryEndsAt: Date?
+    private(set) var lastECGReceivedAt: Date?
+    var isRecovering: Bool { recovery != nil }
+    var hasFreshECG: Bool {
+        isConnected && isECGReady && watchdog.isFresh(at: .now)
+    }
+
     // MARK: - Background/foreground UI throttle (BLE-1)
     public var isUIActive: Bool = true
-    
-    // MARK: - Live Activity throttle (PERF-3)
-    private var lastLiveActivityUpdate: Date = .distantPast
-    
-    
-    // MARK: - Corrupt packet handling (EDGE-2)
-    /// 0 = Store+Flag (default), 1 = Drop, 2 = Interpolate
-    private var corruptedPacketMode: Int = 0
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Exercises the connected layout in synthetic screenshot tests only.
+    func simulateECGReceptionForTesting() {
+        watchdog.receive(at: .now)
+    }
+    #endif
 
     private init() {
-        api.observer = self
-        setupDarwinObserver()
-        
-
-    }
-
-    // MARK: - AppStorage sync
-    private func syncSettingsToProcessor() {
-        let notchMode = UserDefaults.standard.integer(forKey: "powerlineFilterMode")
-        corruptedPacketMode = UserDefaults.standard.integer(forKey: "corruptedPacketHandling")
-        
-        Task {
-            await signalProcessor.configureNotchFilter(mode: notchMode)
+        _ = api // Start the power observer before the wearer chooses a strap.
+        recordingError = monitoringMarker.previousInterruption()
+        StorageManager.shared.onFailure = { [weak self] message in
+            self?.recordingError = message
+            self?.stopStreaming()
         }
+        eventClips.onFailure = { [weak self] message in
+            self?.recordingError = LocalizedMessage("Event clip: ") + message
+            self?.refreshEventCapture()
+        }
+
     }
 
+    func resetLiveExtrema() {
+        liveMinimumHR = nil
+        liveMaximumHR = nil
+    }
 
-    // MARK: - HRV (Artifact filtering)
-    public static func filterNNIntervals(_ rrs: [Int]) -> [Int] {
-        guard !rrs.isEmpty else { return [] }
-        var nn: [Int] = []
-        var lastValid: Int? = nil
-        
-        for rr in rrs {
-            // Physiological limit: ~30 bpm to ~200 bpm
-            guard rr > 300 && rr < 2000 else { continue }
-            
-            if let last = lastValid {
-                let diff = abs(Double(rr - last))
-                let percentChange = diff / Double(last)
-                if percentChange <= 0.20 { // 20% rule for ectopic/artifact beats
-                    nn.append(rr)
-                    lastValid = rr
-                }
-                // Else: reject and keep the previous valid interval for the next comparison
+    private func clearRRMetrics(_ reason: RRVariability.Assessment = .interrupted) {
+        rrRolling.removeAll()
+        variability = reason
+        lastRRInterval = 0; rrWindowCount = 0; lastRRReceivedAt = nil
+    }
+
+    private func clearHRMetrics() {
+        currentHR = 0; lastHRReceivedAt = nil; sensorContact = nil
+        clearRRMetrics()
+    }
+
+    @discardableResult
+    func updateHeartMetrics(hr: UInt8, rrs: [Int], contact: Bool?, at now: Date = Date()) -> HeartRatePacket {
+        expireMetrics(at: now)
+        let wasAvailable = currentHR > 0
+        sensorContact = contact
+        lastHRReceivedAt = now
+        currentHR = contact == false ? 0 : hr
+        if currentHR > 0 {
+            if currentHR < (liveMinimumHR ?? .max) || liveMinimumHR == nil { liveMinimumHR = currentHR }
+            if currentHR > (liveMaximumHR ?? 0) { liveMaximumHR = currentHR }
+        }
+        if currentHR == 0 { clearRRMetrics(contact == false ? .lostContact : .interrupted) }
+        else if !rrs.isEmpty {
+            lastRRReceivedAt = now
+            for rr in rrs {
+                if rr > 0 { rrRolling.append(rr) }
+                else { rrRolling.removeAll() }
+            }
+            rrRolling = Array(rrRolling.suffix(RRVariability.capacity))
+            lastRRInterval = rrRolling.last ?? 0
+            rrWindowCount = rrRolling.count
+            if signalQuality == .low {
+                rrRolling.removeAll()
+                rrWindowCount = 0
+                variability = .poorSignal
             } else {
-                nn.append(rr)
-                lastValid = rr
+                variability = RRVariability.assess(rrRolling)
             }
         }
-        return nn
+        if wasAvailable != (currentHR > 0) { updateLiveActivity() }
+        else { updateLiveActivity(throttled: true) }
+        return HeartRatePacket(timestamp: now.epochMilliseconds, bpm: hr, rrIntervals: rrs,
+                               rmssd: rmssdAvailable ? currentRMSSD : nil, contact: SensorContact(contact))
     }
 
-    public static func calculateRMSSD(_ rr: [Int], filter: Bool = true) -> Double {
-        let cleanRR = filter ? filterNNIntervals(rr) : rr
-        guard cleanRR.count > 1 else { return 0 }
-        let sumSq = zip(cleanRR, cleanRR.dropFirst()).reduce(0.0) { acc, pair in
-            let d = Double(pair.1 - pair.0); return acc + d * d
+    func expireMetrics(at now: Date = Date()) {
+        if let last = lastHRReceivedAt, now.timeIntervalSince(last) > 5 {
+            clearHRMetrics()
+            updateLiveActivity()
+        } else if let last = lastRRReceivedAt, now.timeIntervalSince(last) > 5 {
+            clearRRMetrics()
         }
-        return sqrt(sumSq / Double(cleanRR.count - 1))
     }
-    
+
     // MARK: - Background / Foreground (BLE-1)
     public func pauseUIUpdates() {
         isUIActive = false
     }
-    
+
     public func resumeUIUpdates() {
         isUIActive = true
+        expireMetrics()
+        if CBManager.authorization == .denied || CBManager.authorization == .restricted {
+            if isConnected || isConnecting || isSelectingSensor { disconnect() }
+            bluetoothAvailable = false
+            connectionStatus = LocalizedMessage("Bluetooth access is not allowed. Enable it for this app in iPhone Settings.")
+            return
+        }
+        Task { [weak self] in
+            guard let self, let powered = try? await self.api.read({ $0.isBlePowered }) else { return }
+            if powered && self.bluetoothAvailable != true { self.blePowerOn() }
+        }
+        guard checkRecoveryDeadline() else { return }
+        if isECGReady && !hasFreshECG {
+            recoverConnection(closeTransport: true)
+        } else if isRecovering {
+            driveRecovery()
+        }
     }
 
     // MARK: - Connection
+    func forgetRememberedStrap() {
+        rememberSelection = false
+        UserDefaults.standard.removeObject(forKey: H10RecoveryPolicy.strapKey)
+    }
+
     public func autoConnect() {
-        guard !isConnecting else { return }
-        isConnecting = true
-        connectionFailed = false
-        
-        Task { @MainActor in
-            // Try retrieving system-paired connected device first (if already paired in iOS Settings)
-            let retriever = PairedDeviceRetriever()
-            if let systemPairedId = await retriever.retrievePolarDeviceID() {
-                do {
-                    try api.connectToDevice(systemPairedId)
-                    // Give it 5 seconds to connect
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    if self.isConnected {
-                        UserDefaults.standard.set(systemPairedId, forKey: "LastPolarDeviceID")
-                        return
+        guard !isConnecting, !isDisconnecting, !isConnected, !isStreaming, bluetoothReadyForConnection() else { return }
+        if let saved = UserDefaults.standard.string(forKey: H10RecoveryPolicy.strapKey), H10Sensor.validID(saved) {
+            connect(to: saved)
+        } else { searchForSensors() }
+    }
+
+    private func bluetoothReadyForConnection() -> Bool {
+        if CBManager.authorization == .denied || CBManager.authorization == .restricted {
+            recordingError = LocalizedMessage("Bluetooth access is not allowed. Enable it for this app in iPhone Settings.")
+            return false
+        }
+        guard bluetoothAvailable == true else {
+            recordingError = LocalizedMessage("Bluetooth is not ready. Enable Bluetooth, allow access and try again.")
+            return false
+        }
+        return true
+    }
+
+    public func searchForSensors() {
+        guard !isConnected, !isConnecting, !isDisconnecting, !isStreaming, !isEventRecording, bluetoothReadyForConnection() else { return }
+        disconnect()
+        recordingError = nil; connectionFailed = false
+        nearbySensors = []; discoveryMessage = nil
+        isSelectingSensor = true; isScanning = true
+        connectionStatus = LocalizedMessage("Searching for H10 sensors")
+        let generation = scanGeneration
+        let permit = H10CommandPermit(until: .now + .seconds(20))
+        scanPermit = permit
+        scanTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let devices = try await self.api.read(permit: permit) { $0.searchForDevice(withNameContaining: "H10") }
+                for try await info in devices {
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    guard H10Sensor.isH10(name: info.name, id: info.deviceId) else { continue }
+                    let sensor = H10Sensor(id: info.deviceId, name: info.name, rssi: info.rssi, connectable: info.connectable)
+                    self.nearbySensors.removeAll { $0.id == sensor.id }
+                    self.nearbySensors.append(sensor)
+                    self.nearbySensors.sort {
+                        if $0.connectable != $1.connectable { return $0.connectable }
+                        return $0.rssi > $1.rssi
                     }
-                } catch {
-                    print("❌ connectToDevice (System Paired): \(error)")
                 }
-            }
-            
-            // BLE-2: Try saved device ID next
-            if let savedId = UserDefaults.standard.string(forKey: "LastPolarDeviceID") {
-                do {
-                    try api.connectToDevice(savedId)
-                    // Give saved device 5 seconds to connect before trying auto-connect
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    if self.isConnected { return }
-                } catch {
-                    print("❌ connectToDevice: \(error)")
-                }
-            }
-            
-            // Fall through to auto-connect only if saved ID didn't work
-            if !self.isConnected {
-                do { try await api.startAutoConnectToDevice(-100, service: nil, polarDeviceType: "H10") }
-                catch { print("❌ autoConnect: \(error)") }
-                
-                // 60-second timeout for auto-connect
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
-                if !self.isConnected {
-                    self.isConnecting = false
-                    self.connectionFailed = true
-                }
+                guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                self.finishSearch(message: LocalizedMessage("Search ended. Select a sensor or search again."))
+            } catch {
+                guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                self.finishSearch(message: LocalizedMessage("Search failed: \(error.localizedDescription)"))
             }
         }
+        scanTimeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            guard let self, self.scanGeneration == generation else { return }
+            self.finishSearch(message: self.nearbySensors.isEmpty
+                              ? LocalizedMessage("No H10 found. Check strap contact and whether another device is using its Bluetooth connection.")
+                              : LocalizedMessage("Search complete. Select your sensor by the ID printed on it."))
+        }
+    }
+
+    private func finishSearch(message: LocalizedMessage) {
+        scanPermit?.cancel()
+        scanPermit = nil
+        scanGeneration = UUID()
+        scanTask?.cancel(); scanTask = nil
+        scanTimeoutTask?.cancel(); scanTimeoutTask = nil
+        isScanning = false; discoveryMessage = message
+    }
+
+    public func cancelSensorSelection() {
+        guard isSelectingSensor else { return }
+        finishSearch(message: "")
+        isSelectingSensor = false
+        connectionStatus = ""
+    }
+
+    public func selectSensor(_ id: String) {
+        guard isSelectingSensor, !isConnecting, !isConnected, !isDisconnecting,
+              nearbySensors.contains(where: { $0.id == id && $0.connectable }),
+              bluetoothReadyForConnection() else { return }
+        connect(to: id)
+    }
+
+    private func connect(to id: String) {
+        disconnect() // Cancels the SDK's pending ID search as well as app tasks.
+        lastECGReceivedAt = nil
+        rememberSelection = true
+        initialRetryUsed = false
+        link.begin(id)
+        deviceId = id
+        isConnecting = true; connectionFailed = false; recordingError = nil
+        connectionStatus = LocalizedMessage("Connecting to H10 \(id)")
+        armConnectionTimeout(seconds: 30, message: LocalizedMessage("H10 did not connect. Check the sensor ID, strap contact and other Bluetooth connections. You can choose another sensor."))
+        requestConnection(id)
+    }
+
+    private func armConnectionTimeout(seconds: Double, message: LocalizedMessage) {
+        let phaseDeadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+        let deadline = min(phaseDeadline, recovery?.deadline ?? phaseDeadline)
+        if let connectionPermit {
+            guard connectionPermit.advance(until: deadline) else { return }
+        } else {
+            connectionPermit = H10CommandPermit(until: deadline)
+        }
+        connectionTimeoutTask?.cancel()
+        let generation = link.generation
+        connectionTimeoutTask = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, self.link.generation == generation, self.link.targetID != nil else { return }
+            if self.isRecovering { self.recoverConnection(closeTransport: true) }
+            else { self.failConnection(message) }
+        }
+    }
+
+    private func failConnection(_ message: LocalizedMessage) {
+        let hadRecording = isStreaming || isEventRecording
+        disconnect()
+        connectionFailed = true
+        connectionStatus = LocalizedMessage("Connection needs attention")
+        recordingError = message + (hadRecording ? LocalizedMessage(" The available recording has been closed.") : "")
     }
 
     public func disconnect() {
-        guard !deviceId.isEmpty else { return }
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        wasStreamingBeforeDisconnect = false
-        wasEventRecordingBeforeDisconnect = false
-        do {
-            try api.disconnectFromDevice(deviceId)
-            stopStreaming(); stopEventRecordingWindow(); stopAllStreams()
-        } catch { print("disconnect error: \(error)") }
+        guard !isDisconnecting else { return }
+        connectionPermit?.cancel()
+        connectionPermit = nil
+        let allowStreamCleanup = isConnected && ecgTask != nil
+        let pendingID = link.cancel()
+        finishRecovery()
+        monitoringMarker.clear()
+        resetLiveExtrema()
+        lastMark = nil
+        lastSensorTick = nil
+        lastMappedECGTime = nil
+        connectionTimeoutTask?.cancel(); connectionTimeoutTask = nil
+        finishSearch(message: "")
+        isSelectingSensor = false; isConnecting = false
+        stopStreaming(); stopEventRecordingWindow(); stopAllStreams()
+        isConnected = false; connectionStatus = ""
+        deviceId = ""
+        liveActivity.end()
+        if pendingID != nil || closingID != nil {
+            isDisconnecting = true
+            connectionStatus = LocalizedMessage("Disconnecting from H10")
+            if let id = pendingID { closeTransport(id, afterStream: allowStreamCleanup) }
+        } else if bluetoothAvailable == false {
+            connectionStatus = LocalizedMessage("Bluetooth is unavailable. Enable Bluetooth and allow access in Settings, then reconnect.")
+        }
+    }
+
+    /// Polar callbacks carry a sensor ID but no request token. Keep a barrier
+    /// between attempts, including manual cancellation followed by the same ID.
+    private func closeTransport(_ id: String, afterStream: Bool) {
+        closingID = id
+        closeTask = Task { [weak self] in
+            if afterStream {
+                // SDK 9.1 schedules the PMD stop asynchronously on cancellation.
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            // The SDK's PMD query can outlive our timeout. The close fallback
+            // starts only once the serial owner has actually requested closure.
+            await withCheckedContinuation { completion in
+                self.api.disconnect(id) { completion.resume() }
+            }
+            // A cancelled ID search or failed opening can lack a close callback.
+            // The SDK's own GATT teardown timeout is one second.
+            do { try await Task.sleep(for: .seconds(Self.closeFallback)) } catch { return }
+            guard !Task.isCancelled, self.closingID == id else { return }
+            self.completeTransportClose()
+        }
+    }
+
+    private func completeTransportClose() {
+        closeTask?.cancel()
+        closeTask = nil
+        closingID = nil
+        isDisconnecting = false
+        if isRecovering { driveRecovery() }
+        else if !connectionFailed && bluetoothAvailable != false { connectionStatus = "" }
+    }
+
+    // MARK: - H10 recovery
+    func cancelInterruptionAlert() {
+        interruptionAlert.cancel()
+    }
+
+    private func finishRecovery() {
+        recoveryWake?.cancel()
+        recoveryWake = nil
+        interruptionAlert.cancel()
+        recovery = nil
+        recoveryEndsAt = nil
+    }
+
+    /// Validate before accepting a callback. The deadline task may still be
+    /// suspended when iOS delivers the first Bluetooth event after a long sleep.
+    @discardableResult
+    private func checkRecoveryDeadline() -> Bool {
+        let now = ContinuousClock.now
+        if let recovery {
+            guard now >= recovery.deadline else { return true }
+        } else {
+            // A suspended app may receive queued samples before either the
+            // watchdog or scene activation runs. Never revive an expired session.
+            guard isECGReady, !watchdog.isFresh(at: now), let last = watchdog.lastPacket,
+                  now >= last + H10RecoveryPolicy().window else { return true }
+        }
+        var message = LocalizedMessage("Monitoring stopped. Check the strap and reconnect your H10.")
+        if let lastECGReceivedAt {
+            let time = lastECGReceivedAt.formatted(date: .abbreviated, time: .standard)
+            message = message + LocalizedMessage(" Last ECG received at \(time).")
+        }
+        failConnection(message)
+        return false
+    }
+
+    private func recoverConnection(closeTransport needsClose: Bool) {
+        guard let id = link.targetID else { return }
+        connectionPermit?.cancel()
+        connectionPermit = nil
+        let needsStreamCleanup = isConnected && ecgTask != nil
+        if recovery == nil {
+            let started = watchdog.lastPacket ?? .now
+            let session = H10Recovery(sensorID: id, started: started, policy: H10RecoveryPolicy())
+            recovery = session
+            let remaining = ContinuousClock.now.duration(to: session.deadline)
+            recoveryEndsAt = Date().addingTimeInterval(TimeInterval(remaining.components.seconds))
+            guard checkRecoveryDeadline() else { return }
+            interruptionAlert.schedule(for: session)
+        }
+        _ = link.cancel()
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = nil
+        isConnected = false
+        isConnecting = true
+        stopEventRecordingWindow()
+        stopAllStreams()
+        connectionStatus = bluetoothAvailable == true
+            ? LocalizedMessage("Reconnecting to H10")
+            : LocalizedMessage("Waiting for Bluetooth. Enable it to resume monitoring.")
+        updateLiveActivity()
+
+        if needsClose { closeTransport(id, afterStream: needsStreamCleanup) }
+        driveRecovery()
+    }
+
+    private func scheduleRecoveryWake(at wake: ContinuousClock.Instant, sessionID: UUID) {
+        recoveryWake?.cancel()
+        recoveryWake = Task { [weak self] in
+            do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, self.recovery?.id == sessionID else { return }
+            self.driveRecovery()
+        }
+    }
+
+    private func driveRecovery() {
+        guard var session = recovery else { return }
+        let now = ContinuousClock.now
+        let canConnect = link.targetID == nil && closingID == nil && bluetoothAvailable == true
+        let action = session.advance(at: now, canConnect: canConnect)
+        recovery = session
+        switch action {
+        case .expire:
+            checkRecoveryDeadline()
+        case .wait(let wake):
+            scheduleRecoveryWake(at: wake, sessionID: session.id)
+        case .connect:
+            // Arm the absolute deadline even while an SDK request is pending.
+            scheduleRecoveryWake(at: session.deadline, sessionID: session.id)
+            link.begin(session.sensorID)
+            connectionStatus = LocalizedMessage("Reconnecting to H10")
+            // In SDK 9.1 some failed openings have no observer callback. Bound
+            // each attempt independently and cancel it before issuing another.
+            let seconds = Double(now.duration(to: session.nextAttempt).components.seconds)
+            armConnectionTimeout(seconds: seconds - Self.closeFallback, message: connectionStatus)
+            requestConnection(session.sensorID)
+        }
+    }
+
+    private func requestConnection(_ id: String) {
+        guard let connectionPermit else { return }
+        let generation = link.generation
+        api.connect(id, permit: connectionPermit) { [weak self] detail in
+            guard let self, self.link.generation == generation, self.link.targetID == id,
+                  !self.link.transportConnected, self.checkRecoveryDeadline() else { return }
+            if self.isRecovering { self.recoverConnection(closeTransport: false) }
+            else { self.failConnection(LocalizedMessage("Could not connect: \(detail)")) }
+        }
     }
 
     // MARK: - Streams
-    private func startAllStreams() {
+    private func prepareConnectedTransport() {
         stopAllStreams()
-        syncSettingsToProcessor()
 
-        // ── HR + RR ──────────────────────────────────────────────────────────
-        // CRIT-2: Moved off @MainActor — only UI updates hop to main
-        hrTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            do {
-                try await Task.sleep(nanoseconds: 2_000_000_000)
-                let connected = await MainActor.run { self.isConnected }
-                guard connected else { return }
-                let devId = await MainActor.run { self.deviceId }
-
-                let stream = await MainActor.run { self.api.startHrStreaming(devId) }
-                for try await hrData in stream {
-                    let streaming = await MainActor.run { self.isStreaming }
-                    let eventRec = await MainActor.run { self.isEventRecording }
-                    let uiActive = await MainActor.run { self.isUIActive }
-
-                    for sample in hrData {
-                        let hr = sample.hr
-                        let rrs = sample.rrsMs
-
-                        await MainActor.run {
-                            self.currentHR = hr
-                            self.updateLiveActivityThrottled()
-
-                            if !rrs.isEmpty {
-                                self.lastRRInterval = rrs.last ?? 0
-                                self.rrRolling.append(contentsOf: rrs)
-                                // ALG-6: reduced from 300 to 60 for responsive real-time display
-                                if self.rrRolling.count > 60 {
-                                    self.rrRolling = Array(self.rrRolling.suffix(60))
-                                }
-                                if self.rrRolling.count >= 5 {
-                                    self.currentRMSSD = PolarManager.calculateRMSSD(self.rrRolling)
-                                }
-                            }
-                        }
-
-                        let now = Date()
-                        let ts  = UInt64(now.timeIntervalSince1970 * 1000)
-
-                        if uiActive {
-                            await MainActor.run {
-                                self.hrRolling.append((now, ts, hr))
-                            }
-                        }
-
-                        if streaming || eventRec {
-                            await StorageManager.shared.appendHR(timestamp: ts, bpm: hr)
-                            if !rrs.isEmpty {
-                                let rmssd = await MainActor.run { self.currentRMSSD }
-                                await StorageManager.shared.appendRR(
-                                    timestamp: ts,
-                                    rrIntervals: rrs,
-                                    rmssd: rmssd
-                                )
-                            }
-                        }
-                    }
-                    
-                    // Periodic trim of HR rolling buffer
-                    if uiActive {
-                        let now = Date()
-                        await MainActor.run {
-                            if now.timeIntervalSince(self.lastBufferTrim) > 2.0 {
-                                self.hrRolling.removeAll { now.timeIntervalSince($0.date) > 60 }
-                            }
-                        }
-                    }
+        metricWatchdog = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) }
+                catch { return }
+                guard self.checkRecoveryDeadline() else { return }
+                self.expireMetrics()
+                if self.isECGReady {
+                    self.updateMonitoringMarker()
+                    self.updateLiveActivity(throttled: true)
                 }
-            } catch {
-                if !Task.isCancelled { print("❌ HR stream: \(error)") }
             }
         }
 
-        // ── ECG ──────────────────────────────────────────────────────────────
-        // CRIT-2: Moved off @MainActor
-        ecgTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            
-            var filterBaseline: Double = 0.0
-            var filterSmoothed: Double = 0.0
-            var ecgTimestampAnchorWall: Date? = nil
-            var ecgTimestampAnchorNs: UInt64? = nil
-            var lastValidVoltage: Int32 = 0
-            
-            func filterEcgSample(_ raw: Int32) -> Int32 {
-                let v = Double(raw)
-                filterBaseline = 0.98 * filterBaseline + 0.02 * v
-                filterSmoothed = 0.35 * (v - filterBaseline) + 0.65 * filterSmoothed
-                return Int32(filterSmoothed)
-            }
-            
-            do {
-                try await Task.sleep(nanoseconds: 2_500_000_000)
-                let connected = await MainActor.run { self.isConnected }
-                guard connected else { return }
-                let devId = await MainActor.run { self.deviceId }
+    }
 
-                var settings: PolarSensorSetting? = nil
-                var stream: AsyncThrowingStream<PolarEcgData, Error>? = nil
-                
-                // Retry stream initialization up to 3 times
-                for attempt in 1...3 {
-                    do {
-                        settings = try await self.api.requestStreamSettings(devId, feature: .ecg)
-                        if let s = settings {
-                            stream = await self.api.startEcgStreaming(devId, settings: s.maxSettings())
-                            break // Success!
-                        }
-                    } catch {
-                        print("⚠️ ECG stream init attempt \(attempt) failed: \(error)")
-                        try await Task.sleep(nanoseconds: 2_000_000_000) // Wait 2s before retry
-                    }
+    private func startHRStream() {
+        guard let permit = connectionPermit else { return }
+        let generation = link.generation
+        let id = deviceId
+        hrTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await H10HeartRateStream.observe(
+                isCurrent: {
+                    self.link.accepts(id: id, generation: generation)
+                        && self.checkRecoveryDeadline() && permit.isValid()
+                },
+                subscribe: {
+                    try await self.api.read(permit: permit) { $0.startHrStreaming(id) }
+                },
+                receive: self.receiveHeartRate,
+                interrupted: {
+                    self.clearHRMetrics()
+                    self.updateLiveActivity()
                 }
-                
-                guard let ecgStream = stream else {
-                    print("❌ ECG stream failed to start after 3 attempts.")
+            )
+        }
+    }
+
+    private func receiveHeartRate(_ hrData: PolarHrData) {
+        for sample in hrData {
+            let contact = sample.contactStatusSupported ? sample.contactStatus : nil
+            let packet = updateHeartMetrics(hr: sample.hr, rrs: sample.rrsMs, contact: contact)
+            history.receive(packet)
+            if continuous.window?.contains(packet.timestamp) == true {
+                continuous.storage.appendHeartRate(packet)
+            }
+            eventClips.heartRateStorage(at: packet.timestamp)?.appendHeartRate(packet)
+        }
+    }
+
+    private func startECGStream() {
+        guard let permit = connectionPermit else { return }
+        let generation = link.generation
+        let devId = deviceId
+        connectionStatus = LocalizedMessage("Starting ECG")
+        armConnectionTimeout(seconds: 15, message: LocalizedMessage("The sensor connected but no ECG arrived. Close other ECG apps, check strap contact, then reconnect."))
+        // ── ECG ──────────────────────────────────────────────────────────────
+        // File writes run on StorageManager's serial queue.
+        ecgTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+
+            var displayFilter = ECGDisplayFilter()
+            var timestampMapper = ECGTimestampMapper()
+            do {
+                let offered = try await ECGStreamStartup.settings(
+                    isCurrent: { permit.isValid() && self.link.accepts(id: devId, generation: generation) && self.checkRecoveryDeadline() },
+                    request: { try await self.api.settings(devId, permit: permit) }
+                )
+                guard !Task.isCancelled, self.link.accepts(id: devId, generation: generation),
+                      self.checkRecoveryDeadline() else { return }
+                guard offered.supportsECG else {
+                    self.failConnection(LocalizedMessage("This sensor does not offer the required 130 Hz ECG stream."))
                     return
+                }
+                let ecgStream = try await self.api.read(permit: permit) {
+                    $0.startEcgStreaming(devId, settings: try offered.sensorSetting())
                 }
 
                 for try await ecgData in ecgStream {
+                    guard !Task.isCancelled, permit.isValid(), self.link.accepts(id: devId, generation: generation),
+                          self.checkRecoveryDeadline() else { return }
                     let now = Date()
                     let totalSamples = ecgData.count
-                    guard totalSamples > 0 else { continue }
-                    
-                    if ecgTimestampAnchorWall == nil {
-                        ecgTimestampAnchorWall = now
-                        ecgTimestampAnchorNs = ecgData.first?.timeStamp
+                    let ticks = ecgData.map(\.timeStamp)
+                    guard let timestamps = timestampMapper.admit(ticks, receivedAt: now, previousStreamEnd: self.lastSensorTick),
+                          let first = timestamps.first, let last = timestamps.last else { continue }
+                    if let previous = self.lastMappedECGTime, first <= previous { continue }
+                    if !self.isECGReady, !permit.advance(until: nil) { return }
+                    let internalGap = timestamps.indices.dropFirst().last {
+                        !ECGPlotGeometry.contiguous(timestamps[$0 - 1], timestamps[$0])
                     }
-                    let anchorWall = ecgTimestampAnchorWall!
-                    let anchorNs = ecgTimestampAnchorNs!
+                    let followsGap = self.lastMappedECGTime.map { !ECGPlotGeometry.contiguous($0, first) } ?? false
+                    if followsGap || internalGap != nil {
+                        self.history = PreEventBuffer()
+                        self.clearRRMetrics()
+                        self.qualityWindow = LiveSignalQuality()
+                        self.signalQuality = .unknown
+                    }
+                    self.lastSensorTick = ticks.last
+                    self.lastMappedECGTime = last
+                    self.watchdog.receive(at: .now)
+                    self.lastECGReceivedAt = Date(timeIntervalSince1970: Double(last) / 1000)
+                    if !self.isECGReady {
+                        self.finishRecovery()
+                        self.isECGReady = true
+                        self.watchECGStream(id: devId, generation: generation)
+                        self.connectionStatus = LocalizedMessage("ECG ready")
+                        self.connectionTimeoutTask?.cancel(); self.connectionTimeoutTask = nil
+                        if self.rememberSelection {
+                            UserDefaults.standard.set(devId, forKey: H10RecoveryPolicy.strapKey)
+                            self.rememberSelection = false
+                        }
+                        self.updateMonitoringMarker()
+                        self.updateLiveActivity()
+                    }
 
-                    var batchForStorage: [(UInt64, Int32, Bool)] = []
-                    var batchForUI: [Int32] = []
-                    var batchForProcessor: [(timestamp: UInt64, value: Int32)] = []
-                    batchForStorage.reserveCapacity(totalSamples)
+                    var voltages: [PreEventBuffer.Voltage] = []
+                    var batchForUI: [ECGPlotSample] = []
+                    voltages.reserveCapacity(totalSamples)
                     batchForUI.reserveCapacity(totalSamples)
-                    batchForProcessor.reserveCapacity(totalSamples)
 
-                    var newRolling: [(date: Date, ts: UInt64, val: Int32)] = []
-                    newRolling.reserveCapacity(totalSamples)
-                    
-                    let streaming = await MainActor.run { self.isStreaming }
-                    let eventRec = await MainActor.run { self.isEventRecording }
-                    let uiActive = await MainActor.run { self.isUIActive }
-                    let corruptMode = await MainActor.run { self.corruptedPacketMode }
+                    let uiActive = self.isUIActive
 
-                    for sample in ecgData {
-                        let elapsedNs = sample.timeStamp >= anchorNs ? sample.timeStamp - anchorNs : 0
-                        let sampleDate = anchorWall.addingTimeInterval(Double(elapsedNs) / 1_000_000_000.0)
-                        let sampleTsMs = UInt64(sampleDate.timeIntervalSince1970 * 1000)
-                        
-                        // A raw sample is only truly corrupted if the sensor returns values entirely outside physical human/sensor range
-                        // The baseline offset can naturally reach +/- 300,000 µV, so 500,000 µV is a safe upper bound
-                        let isCorrupt = abs(sample.voltage) > 500_000
-                        
-                        if isCorrupt {
-                            switch corruptMode {
-                            case 1:
-                                continue
-                            case 2:
-                                let interpolated = filterEcgSample(lastValidVoltage)
-                                if uiActive {
-                                    newRolling.append((now, sampleTsMs, interpolated))
-                                    batchForUI.append(interpolated)
-                                }
-                                if streaming || eventRec {
-                                    batchForStorage.append((sampleTsMs, sample.voltage, true))
-                                }
-                            default:
-                                if uiActive {
-                                    batchForUI.append(0)
-                                }
-                                if streaming || eventRec {
-                                    batchForStorage.append((sampleTsMs, sample.voltage, true))
-                                }
-                            }
-                        } else {
-                            lastValidVoltage = sample.voltage
-                            let filtered = filterEcgSample(sample.voltage)
-                            
-                            if uiActive {
-                                newRolling.append((now, sampleTsMs, filtered))
-                                batchForUI.append(filtered)
-                            }
-                            
-                            if streaming || eventRec {
-                                batchForStorage.append((sampleTsMs, sample.voltage, false))
-                            }
-                            
-                            batchForProcessor.append((timestamp: sample.timeStamp, value: sample.voltage))
+                    for (sample, sampleTsMs) in zip(ecgData, timestamps) {
+                        // Out-of-range flag only; this is not a motion-artifact classifier.
+                        let isCorrupt = abs(Int64(sample.voltage)) > 500_000
+
+                        voltages.append((sampleTsMs, sample.voltage, isCorrupt))
+                        let sample = ECGSample(timestamp: sampleTsMs, microVolts: sample.voltage, isEvent: false, isCorrupt: isCorrupt)
+                        if let grade = self.qualityWindow.receive(sample), grade != self.signalQuality {
+                            self.signalQuality = grade
+                            if grade == .low && self.sensorContact != false { self.clearRRMetrics(.poorSignal) }
                         }
-                    }
-                    
-                    if !batchForProcessor.isEmpty {
-                        await self.signalProcessor.processBatch(samples: batchForProcessor)
+                        let filtered = displayFilter.process(sample)
+                        if uiActive { batchForUI.append(ECGPlotSample(timestamp: sampleTsMs, raw: isCorrupt ? nil : Double(sample.microVolts), baselineRemoved: filtered)) }
                     }
 
+                    self.history.receive(voltages.dropFirst(internalGap ?? 0), at: now.epochMilliseconds)
                     if uiActive && !batchForUI.isEmpty {
-                        await MainActor.run { [newRolling, batchForUI] in
-                            self.ecgRolling.append(contentsOf: newRolling)
-                            if now.timeIntervalSince(self.lastBufferTrim) > 2.0 {
-                                let cutoffDate = now.addingTimeInterval(-60)
-                                if let cutoffIdx = self.ecgRolling.firstIndex(where: { $0.date > cutoffDate }) {
-                                    if cutoffIdx > 0 {
-                                        self.ecgRolling.removeFirst(cutoffIdx)
-                                    }
-                                } else {
-                                    self.ecgRolling.removeAll()
-                                }
-                                self.lastBufferTrim = now
-                            }
-                            self.ecgDataPublisher.send(batchForUI)
-                        }
+                        self.ecgDataPublisher.send(batchForUI)
                     }
 
-                    if !batchForStorage.isEmpty {
-                        await StorageManager.shared.appendECGBatch(batchForStorage.map { ($0.0, $0.1, $0.2) })
-                    }
+                    StorageMonitoring.shared.check()
+                    if self.continuous.receive(voltages) { self.stopStreaming() }
+                    if self.eventClips.receive(voltages) { self.refreshEventCapture() }
                 }
+                if !Task.isCancelled, self.link.accepts(id: devId, generation: generation) { self.handleStreamFailure(LocalizedMessage("The ECG stream ended. Reconnect the sensor to continue.")) }
             } catch {
-                if !Task.isCancelled { print("❌ ECG stream: \(error)") }
+                if !Task.isCancelled, self.link.accepts(id: devId, generation: generation) {
+                    self.handleStreamFailure(ECGStreamStartup.failureMessage(error, receivedSamples: self.isECGReady))
+                }
             }
         }
+    }
+
+    private func watchECGStream(id: String, generation: UUID) {
+        streamWatchdog?.cancel()
+        streamWatchdog = Task {
+            while !Task.isCancelled, let deadline = self.watchdog.deadline {
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                guard self.link.accepts(id: id, generation: generation) else { return }
+                if self.isECGReady && !self.hasFreshECG {
+                    self.recoverConnection(closeTransport: true)
+                    return
+                }
+            }
+        }
+    }
+
+    private func updateMonitoringMarker() {
+        let recording = continuous.window != nil ? continuous.storage.latestECGFile : eventClips.latestECGFile
+        monitoringMarker.update(recording: recording)
+    }
+
+    private func handleStreamFailure(_ message: LocalizedMessage) {
+        if isECGReady || isRecovering { recoverConnection(closeTransport: true) }
+        else { failConnection(message) }
     }
 
     private func stopAllStreams() {
+        isECGReady = false
+        qualityWindow = LiveSignalQuality()
+        signalQuality = .unknown
+        watchdog = H10SignalWatchdog()
+        streamWatchdog?.cancel(); streamWatchdog = nil
+        metricWatchdog?.cancel(); metricWatchdog = nil
         hrTask?.cancel();  ecgTask?.cancel()
         hrTask = nil;      ecgTask = nil
-        ecgRolling.removeAll(); hrRolling.removeAll(); rrRolling.removeAll()
-        currentRMSSD = 0;  lastRRInterval = 0
-        Task { await signalProcessor.reset() }
+        history = PreEventBuffer()
+        clearHRMetrics()
+        batteryLevel = nil
     }
 
-    // MARK: - Darwin Notification Observer
-    private func setupDarwinObserver() {
-        let notificationName = "com.ecgpolar.mark_event" as CFString
-        let center = CFNotificationCenterGetDarwinNotifyCenter()
-        let observer = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        CFNotificationCenterAddObserver(
-            center,
-            observer,
-            { (center, observer, name, object, userInfo) in
-                guard let observer = observer else { return }
-                let mySelf = Unmanaged<PolarManager>.fromOpaque(observer).takeUnretainedValue()
-                mySelf.handleDarwinEvent()
-            },
-            notificationName,
-            nil,
-            .deliverImmediately
-        )
+    // MARK: - Manual events (app, notifications, and Live Activity)
+    @discardableResult
+    public func markEvent() -> Bool {
+        guard hasFreshECG, !deviceId.isEmpty else { return false }
+        let clock = Date().epochMilliseconds
+        let timestamp: UInt64
+        if let lastMark, lastMark >= clock, lastMark - clock < 10 {
+            timestamp = lastMark + 1
+        } else {
+            timestamp = clock
+        }
+        guard eventClips.mark(at: timestamp, history: history) else {
+            refreshEventCapture()
+            return false
+        }
+        if !isEventRecording { recordingError = nil }
+        lastMark = timestamp
+        EventPrompts.shared.accept(timestamp)
+        if continuous.window?.contains(timestamp) == true { continuous.storage.markEvent(timestamp: timestamp) }
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        refreshEventCapture()
+        updateMonitoringMarker()
+        return true
     }
 
-    private func handleDarwinEvent() {
-        DispatchQueue.main.async {
-            if self.isConnected {
-                UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-                StorageManager.shared.markEvent()
-                if !self.isStreaming {
-                    self.startEventRecordingWindow()
-                }
-            }
+    private func refreshEventCapture() {
+        eventRecordTask?.cancel()
+        eventRecordTask = nil
+        let wasRecording = isEventRecording
+        isEventRecording = eventClips.end != nil
+        eventCaptureEndsAt = eventClips.end.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+        if wasRecording && !isEventRecording { EventPrompts.shared.captureEnded() }
+        updateLiveActivity()
+        guard let timeout = eventClips.nextTimeout else { return }
+        eventRecordTask = Task {
+            let now = Date().epochMilliseconds
+            do { try await Task.sleep(for: .milliseconds(timeout - min(timeout, now))) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self.eventClips.expire(at: timeout)
+            self.refreshEventCapture()
         }
     }
 
-    private var currentHRZone: Int {
-        let maxHRSetting = UserDefaults.standard.integer(forKey: "userMaxHR")
-        let userMaxHR = maxHRSetting > 50 ? Double(maxHRSetting) : 190.0
-        let p = Double(currentHR) / userMaxHR
-        if p >= 0.90 { return 5 }
-        if p >= 0.80 { return 4 }
-        if p >= 0.70 { return 3 }
-        if p >= 0.60 { return 2 }
-        if p >= 0.50 { return 1 }
-        return 0
+    private var liveActivityStatus: String {
+        if !isConnected { return isRecovering || isStreaming ? AppLocalization.current.text("Reconnecting · ECG gap") : AppLocalization.current.text("Disconnected") }
+        if !hasFreshECG { return AppLocalization.current.text("Waiting for ECG") }
+        if isStreaming && isEventRecording { return AppLocalization.current.text("Recording + event clip") }
+        if isEventRecording { return AppLocalization.current.text("Saving event clip") }
+        return isStreaming ? AppLocalization.current.text("Recording ECG") : AppLocalization.current.text("Ready for events · 30 s buffer")
     }
 
-    // MARK: - Live Activity helpers
-    private func startLiveActivity() {
-        guard activeActivity == nil else { return }
-        let attributes = EcgActivityAttributes(sessionName: "Polar ECG")
-        let state = EcgActivityAttributes.ContentState(
-            isEventRecording: isEventRecording,
-            currentHR: Int(currentHR),
-            currentHRZone: currentHRZone
-        )
-        do {
-            activeActivity = try Activity<EcgActivityAttributes>.request(
-                attributes: attributes,
-                content: ActivityContent(state: state, staleDate: nil),
-                pushType: nil
-            )
-            print("🟢 Started Live Activity: \(activeActivity?.id ?? "")")
-        } catch {
-            print("❌ Failed to start Live Activity: \(error)")
-        }
-    }
-    
-    // PERF-3: Throttled update
-    private func updateLiveActivityThrottled() {
-        let interval = UserDefaults.standard.integer(forKey: "widgetUpdateInterval")
-        let actualInterval = interval > 0 ? Double(interval) : 15.0
-        guard Date().timeIntervalSince(lastLiveActivityUpdate) > actualInterval else { return }
-        lastLiveActivityUpdate = Date()
+    func refreshPresentationPreferences() {
+        objectWillChange.send()
         updateLiveActivity()
     }
-    
-    private func updateLiveActivity() {
-        guard let activity = activeActivity else { return }
-        let state = EcgActivityAttributes.ContentState(
+
+    private func updateLiveActivity(allowStart: Bool = false, throttled: Bool = false) {
+        liveActivity.present(.init(
             isEventRecording: isEventRecording,
             currentHR: Int(currentHR),
-            currentHRZone: currentHRZone
-        )
-        Task {
-            await activity.update(ActivityContent(state: state, staleDate: nil))
-        }
-    }
-    
-    private func stopLiveActivity() {
-        guard let activity = activeActivity else { return }
-        let state = EcgActivityAttributes.ContentState(
-            isEventRecording: false,
-            currentHR: 0,
-            currentHRZone: 0
-        )
-        Task {
-            await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
-            await MainActor.run {
-                self.activeActivity = nil
-            }
-        }
+            recordingStatus: liveActivityStatus,
+            canMarkEvent: hasFreshECG,
+            languageCode: AppLocalization.current.languageCode
+        ), allowStart: allowStart, throttled: throttled)
     }
 
     // MARK: - Session control
-    public func startStreaming() {
-        guard isConnected, !deviceId.isEmpty, !isStreaming, !isEventRecording else { return }
+    public func startStreaming(duration: TimeInterval? = nil) {
+        guard hasFreshECG, !isStreaming else { return }
+        if let duration, !duration.isFinite || !(1...31_536_000).contains(duration) { return }
+        let start = Date()
+        guard continuous.start(at: start, duration: duration) else { return }
+        recordingError = nil
+        recordingStartedAt = start
+        recordingEndsAt = duration.map { start.addingTimeInterval($0) }
         isStreaming = true
+        updateMonitoringMarker()
+        updateLiveActivity()
+        if let deadline = recordingEndsAt {
+            recordingTimer = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                    guard let self, !Task.isCancelled else { return }
+                    self.finishRecordingUI()
+                    // Drain in-flight ECG packets by sample time, independently of event capture.
+                    let drainUntil = deadline.addingTimeInterval(RecordingPolicy.eventDrainSeconds)
+                    try await Task.sleep(for: .seconds(max(0, drainUntil.timeIntervalSinceNow)))
+                    if !Task.isCancelled { self.stopStreaming() }
+                } catch { return }
+            }
+        }
+    }
+
+    private func finishRecordingUI() {
+        isStreaming = false
+        recordingStartedAt = nil
+        recordingEndsAt = nil
         updateLiveActivity()
     }
 
     public func stopStreaming() {
-        guard isStreaming else { return }
-        isStreaming = false
-        updateLiveActivity()
+        guard continuous.window != nil || isStreaming else { return }
+        recordingTimer?.cancel()
+        recordingTimer = nil
+        continuous.stop()
+        finishRecordingUI()
     }
 
-    @MainActor
-    public func startEventRecordingWindow() {
-        guard isConnected, !deviceId.isEmpty, !isStreaming, !isEventRecording else { return }
-        isEventRecording = true
-        updateLiveActivity()
-        StorageManager.shared.startNewSession()
-
-        // Flush rolling buffers (past 30 s)
-        let ecgCopy = ecgRolling
-        let hrCopy = hrRolling
-        let rrCopy = rrRolling
-        let currentRmssdCopy = currentRMSSD
-        for item in ecgCopy { StorageManager.shared.appendECG(timestamp: item.ts, microVolts: item.val) }
-        for item in hrCopy  { StorageManager.shared.appendHR(timestamp: item.ts, bpm: item.bpm) }
-        if !rrCopy.isEmpty  {
-            let ts = UInt64(Date().timeIntervalSince1970 * 1000)
-            StorageManager.shared.appendRR(timestamp: ts, rrIntervals: rrCopy, rmssd: currentRmssdCopy)
+    func resumeRecordingPresentation() {
+        switch continuous.window?.phase(at: Date()) {
+        case .closed: stopStreaming()
+        case .draining: if isStreaming { finishRecordingUI() }
+        case .recording, nil: break
         }
-
-        eventRecordTask?.cancel()
-        eventRecordTask = Task {
-            try? await Task.sleep(nanoseconds: 15_000_000_000) // +15 seconds
-            await MainActor.run { self.stopEventRecordingWindow() }
-        }
+        if eventClips.expire(at: Date().epochMilliseconds) { refreshEventCapture() }
+        expireMetrics()
+        updateLiveActivity(allowStart: isConnected)
     }
 
     @MainActor
     public func stopEventRecordingWindow() {
         guard isEventRecording else { return }
-        isEventRecording = false
-        eventRecordTask?.cancel(); eventRecordTask = nil
-        StorageManager.shared.stopSession()
-        updateLiveActivity()
+        eventClips.stop()
+        refreshEventCapture()
     }
-    
-    // MARK: - Reconnection (CRIT-4)
-    private func attemptReconnection(deviceId: String, attempt: Int) {
-        let maxAttempts = 10
-        guard attempt <= maxAttempts else {
-            DispatchQueue.main.async {
-                self.wasStreamingBeforeDisconnect = false
-                self.wasEventRecordingBeforeDisconnect = false
-                self.isStreaming = false
-                self.isEventRecording = false
-                self.stopLiveActivity()
-                print("⚠️ Reconnection failed after \(maxAttempts) attempts")
+
+}
+
+// MARK: - Polar SDK events
+extension PolarManager {
+    private func receive(_ event: H10SDKObserver.Event) {
+        switch event {
+        case .connecting(let id):
+            guard link.targetID == id, !link.transportConnected, checkRecoveryDeadline() else { return }
+            connectionStatus = isRecovering ? LocalizedMessage("Reconnecting to H10") : LocalizedMessage("Connecting to H10 \(id)")
+        case .connected(let id):
+            transportConnected(id)
+        case .closed(let id, let action):
+            transportClosed(id, action: action)
+        case .ready(let id, let feature):
+            startFeature(feature, on: id)
+        case .ecgUnavailable(let id):
+            guard link.targetID == id, isConnected, !isECGReady, checkRecoveryDeadline() else { return }
+            if isRecovering { recoverConnection(closeTransport: true) }
+            else {
+                failConnection(LocalizedMessage("The connected device reports that ECG streaming is unavailable. Select a Polar H10 and check its firmware."))
             }
+        case .battery(let id, let level):
+            batteryLevelReceived(id, batteryLevel: level)
+        case .power(let enabled):
+            if enabled { blePowerOn() } else { blePowerOff() }
+        }
+    }
+
+    private func transportConnected(_ id: String) {
+        guard checkRecoveryDeadline(), link.targetID == id, connectionPermit?.isValid() == true else {
+            api.disconnect(id)
             return
         }
-        
-        reconnectTask?.cancel()
-        reconnectTask = Task {
-            let delay = min(UInt64(pow(2.0, Double(attempt))) * 1_000_000_000, 30_000_000_000)
-            try? await Task.sleep(nanoseconds: delay)
-            guard !Task.isCancelled else { return }
-            
-            let connected = await MainActor.run { self.isConnected }
-            guard !connected else { return }
-            
-            print("🔄 Reconnection attempt \(attempt)/\(maxAttempts) for device \(deviceId)")
-            do {
-                try self.api.connectToDevice(deviceId)
-                // Wait for connection callback — if it doesn't come, retry
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                let nowConnected = await MainActor.run { self.isConnected }
-                if !nowConnected && !Task.isCancelled {
-                    self.attemptReconnection(deviceId: deviceId, attempt: attempt + 1)
-                }
-            } catch {
-                if !Task.isCancelled {
-                    self.attemptReconnection(deviceId: deviceId, attempt: attempt + 1)
-                }
-            }
+        guard link.connected(id) else { return }
+        isConnected = true
+        isConnecting = false
+        connectionFailed = false
+        deviceId = id
+        prepareConnectedTransport()
+        connectionStatus = LocalizedMessage("Preparing sensor services")
+        armConnectionTimeout(seconds: 30, message: LocalizedMessage("Bluetooth connected, but the ECG service did not become ready. Check H10 firmware and close other sensor apps, then reconnect."))
+        updateLiveActivity(allowStart: true)
+        // 9.1 replays readiness for an already open session. Each feature can
+        // start only once even if the replay races the direct readiness check.
+        let generation = link.generation
+        Task { [weak self] in
+            guard let self, let ready = try? await self.api.read({
+                ($0.isFeatureReady(id, feature: .feature_hr),
+                 $0.isFeatureReady(id, feature: .feature_polar_online_streaming))
+            }), self.link.accepts(id: id, generation: generation) else { return }
+            if ready.0 { self.startFeature(.heartRate, on: id) }
+            if ready.1 { self.startFeature(.ecg, on: id) }
         }
     }
-}
 
-// MARK: - Polar SDK delegates
-extension PolarManager: PolarBleApiObserver {
-    public func deviceConnecting(_ i: PolarDeviceInfo) {}
-    public func deviceConnected(_ i: PolarDeviceInfo) {
-        DispatchQueue.main.async {
-            self.deviceId    = i.deviceId
-            UserDefaults.standard.set(i.deviceId, forKey: "LastPolarDeviceID")
-            self.isConnected = true
-            self.isConnecting = false
-            self.connectionFailed = false
-            self.reconnectTask?.cancel()
-            self.reconnectTask = nil
-            self.startAllStreams()
-            self.startLiveActivity()
-            
-            // CRIT-4: Resume recording state if reconnecting
-            if self.wasStreamingBeforeDisconnect {
-                self.isStreaming = true
-                self.wasStreamingBeforeDisconnect = false
-            }
-            if self.wasEventRecordingBeforeDisconnect {
-                self.isEventRecording = true
-                self.wasEventRecordingBeforeDisconnect = false
-            }
+    private func startFeature(_ feature: H10ConnectionLifecycle.Feature, on id: String) {
+        guard isConnected, checkRecoveryDeadline(), connectionPermit?.isValid() == true,
+              link.request(feature, id: id) else { return }
+        switch feature {
+        case .heartRate: startHRStream()
+        case .ecg: startECGStream()
         }
     }
-    public func deviceDisconnected(_ i: PolarDeviceInfo, pairingError: Bool) {
-        DispatchQueue.main.async {
-            let wasStreaming = self.isStreaming
-            let wasEventRecording = self.isEventRecording
-            
-            self.isConnected = false
-            self.isConnecting = false
-            self.stopAllStreams()
-            self.currentHR = 0; self.batteryLevel = 0
-            
-            // CRIT-4: Auto-reconnect if was actively streaming and not a pairing error
-            if !pairingError && (wasStreaming || wasEventRecording) {
-                self.wasStreamingBeforeDisconnect = wasStreaming
-                self.wasEventRecordingBeforeDisconnect = wasEventRecording
-                // Don't clear streaming flags — preserve intent to resume
-                // Don't stop live activity — keep it as a visual indicator
-                self.attemptReconnection(deviceId: i.deviceId, attempt: 1)
+
+    private func transportClosed(_ id: String, action: H10DisconnectAction) {
+        guard checkRecoveryDeadline() else { return }
+        let isClosing = closingID == id
+        guard isClosing || link.targetID == id else { return }
+        if isClosing && !isRecovering {
+            completeTransportClose()
+            return
+        }
+        switch action {
+        case .removePairing:
+            failConnection(LocalizedMessage("The H10 reported a pairing problem. If it is listed in iPhone Bluetooth settings, forget that H10 entry, then reconnect from this app."))
+        case .retryPairing:
+            failConnection(LocalizedMessage("Pairing did not finish. Put your H10 in pairing mode and connect again."))
+        case .deviceCommand:
+            failConnection(LocalizedMessage("The H10 stopped after a device command. Reconnect when the sensor is ready."))
+        case .lost, .retrySetup:
+            if isClosing {
+                completeTransportClose()
+                return
+            }
+            // An unclassified trailing close from a previous same-ID attempt
+            // cannot interrupt the current opening. Its watchdog remains armed.
+            guard link.transportConnected || action == .retrySetup else { return }
+            guard link.disconnected(id) else { return }
+            if isECGReady || isRecovering {
+                recoverConnection(closeTransport: false)
+            } else if action == .retrySetup && !initialRetryUsed {
+                // Initial security negotiation gets one new attempt. There was
+                // no live ECG yet, so no recovery window or interruption alert.
+                initialRetryUsed = true
+                connectionPermit?.cancel()
+                connectionPermit = nil
+                stopAllStreams()
+                isConnected = false
+                isConnecting = true
+                link.begin(id)
+                connectionStatus = LocalizedMessage("Reconnecting to H10")
+                armConnectionTimeout(seconds: 30, message: LocalizedMessage("H10 did not connect. Check strap contact, the sensor ID and other Bluetooth connections, then try again."))
+                requestConnection(id)
+                updateLiveActivity()
             } else {
-                self.isStreaming = false
-                self.isEventRecording = false
-                self.stopLiveActivity()
+                failConnection(LocalizedMessage("H10 did not connect. Check strap contact, the sensor ID and other Bluetooth connections, then try again."))
             }
         }
+        if isClosing { completeTransportClose() }
     }
+
     public func batteryLevelReceived(_ id: String, batteryLevel: UInt) {
-        DispatchQueue.main.async { self.batteryLevel = batteryLevel }
+        guard isConnected, id == deviceId, batteryLevel <= 100 else { return }
+        self.batteryLevel = batteryLevel
     }
-    public func disInformationReceived(_ id: String, uuid: UUID, value: String) {}
-    public func blePowerOn()  {}
-    public func blePowerOff() {}
-    public func polarityMessageReceived(_ id: String, isPolarityReversed: Bool) {}
-}
+    public func blePowerOn() {
+        bluetoothAvailable = true
+        guard isRecovering, checkRecoveryDeadline() else { return }
+        connectionStatus = LocalizedMessage("Reconnecting to H10")
+        driveRecovery()
+    }
 
-
-// MARK: - Paired Device Retriever
-class PairedDeviceRetriever: NSObject, CBCentralManagerDelegate {
-    private var centralManager: CBCentralManager!
-    private var continuation: CheckedContinuation<String?, Never>?
-    
-    override init() {
-        super.init()
-        centralManager = CBCentralManager(delegate: self, queue: nil)
-    }
-    
-    func retrievePolarDeviceID() async -> String? {
-        if centralManager.state == .poweredOn {
-            return getPolarID()
+    public func blePowerOff() {
+        bluetoothAvailable = false
+        if isECGReady || isRecovering {
+            if link.targetID != nil { recoverConnection(closeTransport: true) }
+            connectionStatus = LocalizedMessage("Waiting for Bluetooth. Enable it to resume monitoring.")
+            return
         }
-        
-        return await withCheckedContinuation { cont in
-            self.continuation = cont
-            // wait for delegate callback, with 2-second timeout
-            Task {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if let cont = self.continuation {
-                    self.continuation = nil
-                    cont.resume(returning: nil)
-                }
-            }
-        }
-    }
-    
-    private func getPolarID() -> String? {
-        // Look for devices broadcasting Heart Rate service (180D)
-        let peripherals = centralManager.retrieveConnectedPeripherals(withServices: [CBUUID(string: "180D")])
-        for p in peripherals {
-            if let name = p.name, name.hasPrefix("Polar H10") {
-                let parts = name.split(separator: " ")
-                if let last = parts.last {
-                    return String(last)
-                }
-            }
-        }
-        return nil
-    }
-    
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn {
-            if let cont = continuation {
-                continuation = nil
-                cont.resume(returning: getPolarID())
-            }
-        } else if central.state != .unknown && central.state != .resetting {
-            if let cont = continuation {
-                continuation = nil
-                cont.resume(returning: nil)
-            }
-        }
+        if isConnected || isConnecting || isSelectingSensor { disconnect() }
+        connectionStatus = LocalizedMessage("Bluetooth is unavailable. Enable Bluetooth and allow access in Settings, then reconnect.")
     }
 }

@@ -1,17 +1,30 @@
 import AppIntents
 import Foundation
-import UIKit
 
+/// Included in both targets. LiveActivityIntent executes in the app process.
 struct MarkEventIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource = "Mark Event"
-    
-    init() {}
-    
+    static let title: LocalizedStringResource = "Mark Event"
+
+    @MainActor
     func perform() async throws -> some IntentResult {
-        // Post Darwin Notification to run event marking in main application background
-        let notificationName = "com.ecgpolar.mark_event" as CFString
-        let center = CFNotificationCenterGetDarwinNotifyCenter()
-        CFNotificationCenterPostNotification(center, CFNotificationName(notificationName), nil, nil, true)
+        guard try saveEvent() else { throw MarkEventError.unavailable }
         return .result()
+    }
+
+    @MainActor
+    private func saveEvent() throws -> Bool {
+        #if ECG_WIDGET_EXTENSION
+        // The extension supplies metadata; acquisition state belongs to the app.
+        throw MarkEventError.unavailable
+        #else
+        return PolarManager.shared.markEvent()
+        #endif
+    }
+}
+
+private enum MarkEventError: LocalizedError {
+    case unavailable
+    var errorDescription: String? {
+        AppLocalization.current.text("The event was not saved. Open the app and check the H10 connection and ECG recording status.")
     }
 }

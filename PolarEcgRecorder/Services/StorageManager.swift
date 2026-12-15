@@ -1,207 +1,269 @@
 import Foundation
-import SwiftUI
-import Combine
 
-// MARK: - Storage Manager
-public class StorageManager {
+/// Every recorder has a serial file queue. The registry hides both active event
+/// clips and continuous recordings from history until all their files are closed.
+nonisolated private final class ActiveRecordings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var roots: Set<URL> = []
+    func insert(_ root: URL) { lock.withLock { _ = roots.insert(root) } }
+    func remove(_ root: URL) { lock.withLock { _ = roots.remove(root) } }
+    func contains(_ root: URL) -> Bool { lock.withLock { roots.contains(root) } }
+}
+
+/// File state is confined to ioQ; UI callbacks are main-actor isolated. Each
+/// instance owns one recording; the app uses separate continuous/event instances.
+nonisolated public final class StorageManager: @unchecked Sendable {
     public static let shared = StorageManager()
-    public var eventState: EventState?
+    private static let active = ActiveRecordings()
+    @MainActor var onFailure: ((LocalizedMessage) -> Void)?
 
-    private var ecgHandle: FileHandle?
-    private var hrHandle:  FileHandle?
-    private var rrHandle:  FileHandle?
+    private let directory: URL
+    private let ioQ = DispatchQueue(label: "com.ecgpolar.io", qos: .utility)
+    private var handles: [String: FileHandle] = [:]
+    private var sessionRoot: String?
+    private var startedAt: UInt64 = 0
+    private var mode: RecordingMode = .continuous
+    private var currentPart: Int?
+    private var createdParts: Set<Int> = []
+    private var lastSync = Date()
+    private var ecgEvents: [UInt64] = []
+    private var hrEvents: [UInt64] = []
 
-    private var sessionStart: Date?
-    private let splitInterval: TimeInterval = 3600
-    private let ioQ = DispatchQueue(label: "com.ecgpolar.io", qos: .background)
-    
-    // CRIT-5: Periodic fsync counter
-    private var writesSinceSync = 0
-    private let syncThreshold = 260  // ~2 seconds of ECG data at 130 Hz
-    
-    // CRIT-6: Guard against double session start
-    private var isSessionActive = false
-
-    private init() {}
-
-    // MARK: - Session lifecycle
-    public func startNewSession() { ioQ.async { self.internalStart() } }
-    public func stopSession()      { ioQ.async { self.internalStop()  } }
-
-    private func internalStart() {
-        // CRIT-6: Guard against double start
-        if isSessionActive {
-            print("⚠️ StorageManager: startNewSession called while session already active — ignoring")
-            return
-        }
-        internalStop()
-        let now = Date()
-        sessionStart = now
-        isSessionActive = true
-        writesSinceSync = 0
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let ts = f.string(from: now)
-
-        ecgHandle = makeHandle(prefix: "ECG", ts: ts, header: "timestamp,microvolts,event\n")
-        hrHandle  = makeHandle(prefix: "HR",  ts: ts, header: "timestamp,bpm,event\n")
-        rrHandle  = makeHandle(prefix: "HRV", ts: ts, header: "timestamp,rmssd,rr_intervals_ms\n")
-        print("✅ Session started: \(ts)")
+    init(directory: URL = PrivateFiles.root) {
+        self.directory = directory
     }
 
-    private func internalStop() {
-        // CRIT-5: Final sync before closing
-        ecgHandle?.synchronizeFile()
-        hrHandle?.synchronizeFile()
-        rrHandle?.synchronizeFile()
-        [ecgHandle, hrHandle, rrHandle].forEach { $0?.closeFile() }
-        ecgHandle = nil; hrHandle = nil; rrHandle = nil; sessionStart = nil
-        isSessionActive = false
-        writesSinceSync = 0
-    }
-
-    private func rotateIfNeeded() {
-        guard let s = sessionStart, Date().timeIntervalSince(s) >= splitInterval else { return }
-        isSessionActive = false  // Allow internalStart to proceed
-        internalStart()
-    }
-
-    private func makeHandle(prefix: String, ts: String, header: String) -> FileHandle? {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let url  = docs.appendingPathComponent("\(prefix)_\(ts).csv")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: header.data(using: .utf8))
-        }
-        let h = try? FileHandle(forWritingTo: url)
-        h?.seekToEndOfFile()
-        return h
-    }
-    
-    // MARK: - Periodic fsync (CRIT-5)
-    private func syncIfNeeded() {
-        writesSinceSync += 1
-        if writesSinceSync >= syncThreshold {
-            ecgHandle?.synchronizeFile()
-            hrHandle?.synchronizeFile()
-            rrHandle?.synchronizeFile()
-            writesSinceSync = 0
+    var latestECGFile: URL? {
+        ioQ.sync {
+            guard let root = sessionRoot, let part = currentPart else { return nil }
+            let key = mode == .continuous ? root + String(format: "_part%04d", part + 1) : root
+            return directory.appendingPathComponent("ECG_\(key).csv")
         }
     }
 
-    // MARK: - Event tag
-    private var ecgEventTimestamp: UInt64? = nil
-    private var hrEventTimestamp: UInt64? = nil
-
-    public func markEvent() {
-        let ts = UInt64(Date().timeIntervalSince1970 * 1000)
-        ioQ.async {
-            self.ecgEventTimestamp = ts
-            self.hrEventTimestamp = ts
+    @discardableResult
+    public func startNewSession(mode: RecordingMode = .continuous, at date: Date = Date()) -> Bool {
+        ioQ.sync {
+            guard sessionRoot == nil else { return false }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            let base = formatter.string(from: date) + (mode == .event ? "_event" : "")
+            var root = base
+            var suffix = 1
+            func firstFile(_ root: String) -> URL {
+                let key = mode == .continuous ? root + "_part0001" : root
+                return directory.appendingPathComponent("ECG_\(key).csv")
+            }
+            while FileManager.default.fileExists(atPath: firstFile(root).path) {
+                root = "\(base)_\(suffix)"; suffix += 1
+            }
+            self.mode = mode
+            startedAt = UInt64(max(0, date.timeIntervalSince1970 * 1000))
+            sessionRoot = root
+            Self.active.insert(directory.appendingPathComponent(root))
+            createdParts.removeAll()
+            ecgEvents.removeAll(); hrEvents.removeAll()
+            return openPart(0)
         }
     }
 
-    private func consumeEcgEventTag(for ts: UInt64) -> String {
-        guard let et = ecgEventTimestamp else { return "" }
-        if ts >= et { ecgEventTimestamp = nil; return "EVENT" }
-        return ""
+    /// Route by measurement timestamp, not arrival order. A delayed HR packet can
+    /// reopen its previous part without duplicating headers or overwriting ECG.
+    private func preparePart(for timestamp: UInt64) -> Bool {
+        guard sessionRoot != nil else { return false }
+        let elapsed = timestamp >= startedAt ? timestamp - startedAt : 0
+        let part = mode == .continuous ? Int(elapsed / UInt64(RecordingPolicy.continuousPartSeconds * 1000)) : 0
+        return currentPart == part || openPart(part)
     }
 
-    private func consumeHrEventTag(for ts: UInt64) -> String {
-        guard let et = hrEventTimestamp else { return "" }
-        if ts >= et { hrEventTimestamp = nil; return "EVENT" }
-        return ""
+    private func openPart(_ part: Int) -> Bool {
+        guard let root = sessionRoot else { return false }
+        let key = mode == .continuous ? root + String(format: "_part%04d", part + 1) : root
+        var created: [URL] = []
+        do {
+            try closeHandles()
+            try PrivateFiles.prepareDirectory(directory)
+            for kind in RecordingCSV.allCases {
+                let prefix = kind.rawValue
+                let url = directory.appendingPathComponent("\(prefix)_\(key).csv")
+                if !createdParts.contains(part) {
+                    try Data(kind.header.utf8).write(to: url, options: .withoutOverwriting)
+                    created.append(url)
+                    try PrivateFiles.protect(url)
+                }
+                let handle = try FileHandle(forWritingTo: url)
+                handles[prefix] = handle
+                try handle.seekToEnd()
+            }
+            createdParts.insert(part)
+            currentPart = part
+            lastSync = Date()
+            return true
+        } catch {
+            fail(error)
+            for url in created { try? FileManager.default.removeItem(at: url) }
+            return false
+        }
     }
 
-    // MARK: - Append helpers
+    private func closeHandles() throws {
+        for handle in handles.values { try handle.synchronize(); try handle.close() }
+        handles.removeAll(); currentPart = nil
+    }
+
+    private func clearSession() {
+        if let root = sessionRoot { Self.active.remove(directory.appendingPathComponent(root)) }
+        sessionRoot = nil; currentPart = nil; createdParts.removeAll()
+        ecgEvents.removeAll(); hrEvents.removeAll()
+    }
+
+    public func stopSession() {
+        ioQ.sync {
+            do { try closeHandles(); clearSession() }
+            catch { fail(error) }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        for handle in handles.values { try? handle.close() }
+        handles.removeAll(); clearSession()
+        let message = LocalizedMessage("Recording could not be saved: \(error.localizedDescription)")
+        DispatchQueue.main.async { self.onFailure?(message) }
+    }
+
+    @discardableResult
+    public func markEvent(timestamp: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) -> Bool {
+        ioQ.sync {
+            guard preparePart(for: timestamp) else { return false }
+            ecgEvents.append(timestamp); hrEvents.append(timestamp)
+            write("\(timestamp)\n", prefix: "EVENT", forceSync: true)
+            return sessionRoot != nil
+        }
+    }
+
+    private func consumeEvent(_ events: inout [UInt64], timestamp: UInt64) -> Bool {
+        guard let first = events.first, timestamp >= first else { return false }
+        events.removeFirst()
+        return true
+    }
+
     public func appendECG(timestamp: UInt64, microVolts: Int32) {
-        ioQ.async {
-            self.rotateIfNeeded()
-            let tag = self.consumeEcgEventTag(for: timestamp)
-            self.write("\(timestamp),\(microVolts),\(tag)\n", to: self.ecgHandle)
-            self.syncIfNeeded()
-        }
+        appendECGBatch([(timestamp, microVolts, false)])
     }
 
-    /// Batch append with optional CORRUPT flag per sample.
-    /// Tuple: (timestamp_ms, raw_voltage, isCorrupt)
     public func appendECGBatch(_ batch: [(UInt64, Int32, Bool)]) {
         ioQ.async {
-            self.rotateIfNeeded()
             var chunk = ""
-            for (ts, v, isCorrupt) in batch {
-                let eventTag = self.consumeEcgEventTag(for: ts)
-                // Combine tags: EVENT and/or CORRUPT
+            var chunkPart: Int?
+            for (timestamp, voltage, corrupt) in batch {
+                let elapsed = timestamp >= self.startedAt ? timestamp - self.startedAt : 0
+                let part = self.mode == .continuous ? Int(elapsed / UInt64(RecordingPolicy.continuousPartSeconds * 1000)) : 0
+                if chunkPart != part {
+                    if !chunk.isEmpty { self.write(chunk, prefix: "ECG"); chunk = "" }
+                    guard self.preparePart(for: timestamp) else { return }
+                    chunkPart = part
+                }
                 var tags: [String] = []
-                if !eventTag.isEmpty { tags.append(eventTag) }
-                if isCorrupt { tags.append("CORRUPT") }
-                chunk.append("\(ts),\(v),\(tags.joined(separator: "|"))\n")
+                if self.consumeEvent(&self.ecgEvents, timestamp: timestamp) { tags.append("EVENT") }
+                if corrupt { tags.append("CORRUPT") }
+                chunk += "\(timestamp),\(voltage),\(tags.joined(separator: "|"))\n"
             }
-            self.write(chunk, to: self.ecgHandle)
-            self.syncIfNeeded()
+            if !chunk.isEmpty { self.write(chunk, prefix: "ECG") }
         }
     }
-    
-    /// Legacy batch append without corrupt flag (backward compatible)
+
     public func appendECGBatch(_ batch: [(UInt64, Int32)]) {
         appendECGBatch(batch.map { ($0.0, $0.1, false) })
     }
 
-    public func appendHR(timestamp: UInt64, bpm: UInt8) {
+    func appendHeartRate(_ packet: HeartRatePacket) {
         ioQ.async {
-            self.rotateIfNeeded()  // EDGE-3: rotation now in all append methods
-            let tag = self.consumeHrEventTag(for: timestamp)
-            self.write("\(timestamp),\(bpm),\(tag)\n", to: self.hrHandle)
-            self.syncIfNeeded()
+            let timestamp = packet.timestamp
+            guard self.preparePart(for: timestamp) else { return }
+            let tag = self.consumeEvent(&self.hrEvents, timestamp: timestamp) ? "EVENT" : ""
+            let contact = packet.contact.rawValue
+            self.write("\(timestamp),\(packet.bpm),\(tag),\(contact)\n", prefix: "HR")
+            guard !packet.rrIntervals.isEmpty else { return }
+            let value = packet.rmssd.map { String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), $0) } ?? ""
+            let intervals = packet.rrIntervals.map(String.init).joined(separator: ";")
+            self.write("\(timestamp),\(value),\(intervals),\(contact)\n", prefix: "HRV")
         }
     }
 
-    /// Writes RMSSD and raw RR intervals (ms) to a dedicated HRV file.
-    public func appendRR(timestamp: UInt64, rrIntervals: [Int], rmssd: Double) {
-        ioQ.async {
-            self.rotateIfNeeded()  // EDGE-3: rotation now in all append methods
-            let rrs = rrIntervals.map(String.init).joined(separator: ";")
-            self.write("\(timestamp),\(String(format: "%.2f", rmssd)),\(rrs)\n", to: self.rrHandle)
-            self.syncIfNeeded()
-        }
+    private func write(_ text: String, prefix: String, forceSync: Bool = false) {
+        guard let handle = handles[prefix] else { return }
+        do {
+            try handle.write(contentsOf: Data(text.utf8))
+            if forceSync || Date().timeIntervalSince(lastSync) >= 2 {
+                for file in handles.values { try file.synchronize() }
+                lastSync = Date()
+            }
+        } catch { fail(error) }
     }
 
-    private func write(_ line: String, to handle: FileHandle?) {
-        guard let d = line.data(using: .utf8) else { return }
-        handle?.write(d)
-    }
-
-    // MARK: - File management
     public func getAllSavedFiles() -> [URL] {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let all  = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
-        return all.filter { $0.pathExtension == "csv" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        ioQ.sync {
+            let all = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            return all.filter { $0.pathExtension == "csv" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        }
     }
 
-    /// Groups ECG / HR / HRV files by session timestamp.
     public func getGroupedSessions() -> [SessionGroup] {
         var groups: [String: SessionGroup] = [:]
         for url in getAllSavedFiles() {
             let name = url.deletingPathExtension().lastPathComponent
-            // Format: PREFIX_YYYY-MM-DD_HH-mm-ss  →  split on first "_"
             guard let cut = name.firstIndex(of: "_") else { continue }
-            let prefix = String(name[name.startIndex..<cut])
-            let key    = String(name[name.index(after: cut)...])
-            if groups[key] == nil { groups[key] = SessionGroup(sessionKey: key) }
-            switch prefix {
-            case "ECG": groups[key]?.ecgURL = url
-            case "HR":  groups[key]?.hrURL  = url
-            case "HRV": groups[key]?.hrvURL = url
-            default: break
+            let prefix = String(name[..<cut])
+            let key = String(name[name.index(after: cut)...])
+            let group = SessionGroup(sessionKey: key)
+            guard !Self.active.contains(directory.appendingPathComponent(group.recordingRootKey)),
+                  let kind = RecordingCSV(rawValue: prefix) else { continue }
+            if groups[key] == nil { groups[key] = group }
+            switch kind {
+            case .ecg: groups[key]?.ecgURL = url
+            case .hr: groups[key]?.hrURL = url
+            case .rr: groups[key]?.hrvURL = url
+            case .events: groups[key]?.eventURL = url
             }
         }
-        return groups.values.filter { !$0.allURLs.isEmpty }.sorted { $0.sessionKey > $1.sessionKey }
+        return groups.values.sorted { $0.sessionKey > $1.sessionKey }
     }
 
-    public func deleteFile(at url: URL)            { try? FileManager.default.removeItem(at: url) }
-    public func deleteGroup(_ g: SessionGroup) {
-        g.allURLs.forEach { deleteFile(at: $0) }
-        
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let pdfURL = docs.appendingPathComponent("ECG_Report_\(g.sessionKey).pdf")
-        deleteFile(at: pdfURL)
+    func remove(_ recording: SavedRecording) throws {
+        try remove(recording, deleteUnreferencedNotes: true)
+    }
+
+    private func remove(_ recording: SavedRecording, deleteUnreferencedNotes: Bool) throws {
+        try ioQ.sync {
+            guard !Self.active.contains(directory.appendingPathComponent(recording.id)) else { return }
+            guard recording.files.allSatisfy({ $0.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL }) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            // Either file can be the last copy of a mark. Automatic retention
+            // has separate semantics and never requests deletion of notes.
+            var unreferenced: Set<UInt64> = deleteUnreferencedNotes
+                ? Set(recording.parts.flatMap(ECGAnalyzer.eventTimestamps)) : []
+            if !unreferenced.isEmpty {
+                // Include active files, which are deliberately hidden from history.
+                let ledgers = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                for ledger in ledgers where ledger.lastPathComponent.hasPrefix("EVENT_")
+                        && ledger.pathExtension == "csv" && !recording.files.contains(ledger) {
+                    if unreferenced.isEmpty { break }
+                    unreferenced.subtract(try ECGAnalyzer.readEventLedger(at: ledger))
+                }
+            }
+            for file in recording.files { try FileManager.default.removeItem(at: file) }
+            let details = PersonalRecords(directory: directory)
+            for mark in unreferenced { try details.save(SymptomNote(), for: mark) }
+        }
+    }
+
+    func removeExpired(days: Int, now: Date = Date()) throws {
+        guard days > 0 else { return }
+        for item in SavedRecording.group(getGroupedSessions()) where item.expired(days: days, now: now) {
+            try remove(item, deleteUnreferencedNotes: false)
+        }
     }
 }
